@@ -1,6 +1,10 @@
 
 // TO use C++ 20 designated initializers for vulkan structures, must be defined
 // before including the vulkan-hpp headers
+#include <algorithm>
+#include <limits>
+#include <optional>
+#include <sys/types.h>
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 
 #include <cstdint>
@@ -95,29 +99,67 @@ private:
   static constexpr int width = 800;
   static constexpr int height = 600;
 
+  /*
+   * order maintained, objects destroyed in reverse declaration order
+   */
+  GLFWGuard glfwGuard;
+  GLFWwindow *window = nullptr;
+
   // the debug messenger must be destroyed before its instance, and the instance
   // must be destroyed before the context
   vk::raii::Context context; // entry point for vulkan raii system
   vk::raii::Instance instance =
       nullptr; // declares a raii wrapper for a vulkan instance
   vk::raii::DebugUtilsMessengerEXT debugMessenger = nullptr;
+
+  // presentation target
+  vk::raii::SurfaceKHR surface = nullptr;
+
+  // physical and logical devices
   vk::raii::PhysicalDevice physicalDevice =
       nullptr; // selected actual GPU e.g discrete, integrated
   vk::raii::Device device =
       nullptr; // logical device to interface with our selected physical device
+
+  // queues
   vk::raii::Queue graphicsQueue =
       nullptr; // a queue is where we submit gpu work( capabilities classes:
-               // graphics(rendering ops), compute(general purpose GPU
-               // computation), transfer(memory transfer ops))
+  // graphics(rendering ops), compute(general purpose GPU
+  // computation), transfer(memory transfer ops))
+  vk::raii::Queue presentationQueue = nullptr;
+
+  struct QueueFamilyIndices {
+    std::optional<uint32_t> graphicsFamily;
+    std::optional<uint32_t> presentFamily;
+
+    bool is_complete() const {
+      return graphicsFamily.has_value() && presentFamily.has_value();
+    }
+  };
+  QueueFamilyIndices queueFamilyIndices;
+
+  // swapchain
+  vk::raii::SwapchainKHR swapChain = nullptr; // owns the vulkan swapchain
+  std::vector<vk::Image>
+      swapChainImages; // contains handles to images owned by swapchain
+  std::vector<vk::raii::ImageView> swapChainImageViews; // owns the created
+                                                        // image views
+  vk::SurfaceFormatKHR
+      swapChainSurfaceFormat{};   // store selected format and color space
+  vk::Extent2D swapChainExtent{}; // sotores image dimensions
 
   // index of queue family we wanna use for graphics operation
-  uint32_t graphicsQueueFamilyIndex = 0;
+  // uint32_t graphicsQueueFamilyIndex = 0;
 
-  /*
-   * order maintained, objects destroyed in reverse declaration order
-   */
-  GLFWGuard glfwGuard;
-  GLFWwindow *window = nullptr;
+  struct SwapChainSupportDetails {
+    vk::SurfaceCapabilitiesKHR capabilities; // what image dimensions, counts
+                                             // and usage options are supported?
+    std::vector<vk::SurfaceFormatKHR>
+        formats; // what pixel format and color spaces are supported
+    std::vector<vk::PresentModeKHR>
+        presentModes; // how can completed images be scheduled for display e.g.
+                      // fifo, immediate ...
+  };
 
   void initWindow() {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
@@ -139,9 +181,14 @@ private:
     createInstance();
     setupDebugMessenger();
 
+    createSurface();
+
     pickPhysicalDevice();
     createLogicalDevice();
     retrieveGraphicsQueue();
+
+    createSwapChain();
+    createImageViews();
   }
 
   void mainLoop() {
@@ -151,12 +198,19 @@ private:
   }
 
   void cleanup() {
+    swapChainImageViews.clear();
+
+    swapChainImages.clear();
+
+    swapChain = nullptr;
+
+    surface = nullptr;
+
     if (window != nullptr) {
       glfwDestroyWindow(window);
       window = nullptr;
     }
   }
-
   // check validation layer availability
   void checkValidationLayerSupport() {
     const std::vector<const char *> validationLayers = {
@@ -221,7 +275,7 @@ private:
 
   // create vulkan instance
   void createInstance() {
-    vk::ApplicationInfo appInfo{.pApplicationName = "Vulkab Learning",
+    vk::ApplicationInfo appInfo{.pApplicationName = "Vulkan Learning",
                                 .apiVersion = vk::ApiVersion13};
 
     const std::vector<const char *> validation_layers = {
@@ -251,24 +305,61 @@ private:
 
   // unsigned int not used coz it needs to represent two outcomes, valid queue
   // family index (0,1,2,..) or failure(-1)
-  int32_t findGraphicsQueueFamily(const vk::raii::PhysicalDevice &gpu) {
+  //   int32_t findGraphicsQueueFamily(const vk::raii::PhysicalDevice &gpu) {
+  //     auto queueFamilies = gpu.getQueueFamilyProperties();
+  //
+  //     for (uint32_t i{0}; i < queueFamilies.size(); ++i) {
+  //       const auto &queueFamily = queueFamilies[i];
+  //
+  //       bool supportsGraphics = static_cast<bool>(queueFamily.queueFlags &
+  //                                                 vk::QueueFlagBits::eGraphics);
+  //
+  //       // check if queue family contains at least one queue
+  //       bool hasQueues = queueFamily.queueCount > 0;
+  //
+  //       if (supportsGraphics && hasQueues) {
+  //         return static_cast<int32_t>(i);
+  //       }
+  //     }
+  //
+  //     return -1;
+  //   }
+
+  QueueFamilyIndices findQueueFamilies(const vk::raii::PhysicalDevice &gpu) {
+    QueueFamilyIndices indices;
+
     auto queueFamilies = gpu.getQueueFamilyProperties();
 
     for (uint32_t i{0}; i < queueFamilies.size(); ++i) {
       const auto &queueFamily = queueFamilies[i];
 
-      bool supportsGraphics = static_cast<bool>(queueFamily.queueFlags &
-                                                vk::QueueFlagBits::eGraphics);
+      if (queueFamily.queueCount == 0) {
+        continue;
+      }
+      // does this family suppoort graphics
+      bool supportGraphics = static_cast<bool>(queueFamily.queueFlags &
+                                               vk::QueueFlagBits::eGraphics);
+      // does this family support presentation
+      bool supportPresentation =
+          static_cast<bool>(gpu.getSurfaceSupportKHR(i, *surface));
 
-      // check if queue family contains at least one queue
-      bool hasQueues = queueFamily.queueCount > 0;
+      // a family must contain at least one queue
+      // bool hasQueues = queueFamily.queueCount > 0;
 
-      if (supportsGraphics && hasQueues) {
-        return static_cast<int32_t>(i);
+      // support may belong to diff queue families
+      if (supportGraphics) {
+        indices.graphicsFamily = i;
+      }
+      if (supportPresentation) {
+        indices.presentFamily = i;
+      }
+
+      if (indices.is_complete()) {
+        break;
       }
     }
 
-    return -1;
+    return indices;
   }
 
   // check whether the GPU supports all the device extensions our application
@@ -306,9 +397,9 @@ private:
     }
 
     // Require a graphics-capable queue family
-    int32_t graphicsIndex = findGraphicsQueueFamily(gpu);
+    QueueFamilyIndices indices = findQueueFamilies(gpu);
 
-    if (graphicsIndex < 0) {
+    if (!indices.is_complete()) {
       return false;
     }
 
@@ -387,8 +478,10 @@ private:
       if (isDeviceSuitable(gpu)) {
         physicalDevice = std::move(gpu);
 
-        graphicsQueueFamilyIndex =
-            static_cast<uint32_t>(findGraphicsQueueFamily(physicalDevice));
+        // graphicsQueueFamilyIndex =
+        //     static_cast<uint32_t>(findGraphicsQueueFamily(physicalDevice));
+
+        queueFamilyIndices = findQueueFamilies(physicalDevice);
 
         std::cout << "Selected GPU: " << properties.deviceName << '\n';
 
@@ -407,10 +500,25 @@ private:
      */
     float queuePriority = 1.0f;
 
-    vk::DeviceQueueCreateInfo queueCreateInfo{
-        .queueFamilyIndex = graphicsQueueFamilyIndex,
-        .queueCount = 1,
-        .pQueuePriorities = &queuePriority};
+    std::vector<uint32_t> uniqueQueueFamilies = {
+        *queueFamilyIndices.graphicsFamily};
+
+    // if they belong to different families
+    if (queueFamilyIndices.presentFamily != queueFamilyIndices.graphicsFamily) {
+      uniqueQueueFamilies.push_back(*queueFamilyIndices.presentFamily);
+    }
+
+    std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
+    for (uint32_t family : uniqueQueueFamilies) {
+      queueCreateInfos.push_back({.queueFamilyIndex = family,
+                                  .queueCount = 1,
+                                  .pQueuePriorities = &queuePriority});
+    }
+
+    // vk::DeviceQueueCreateInfo queueCreateInfo{
+    //     .queueFamilyIndex = graphicsQueueFamilyIndex,
+    //     .queueCount = 1,
+    //     .pQueuePriorities = &queuePriority};
 
     vk::StructureChain<vk::PhysicalDeviceFeatures2,
                        vk::PhysicalDeviceVulkan11Features,
@@ -432,8 +540,8 @@ private:
 
     vk::DeviceCreateInfo deviceCreateInfo{
         .pNext = &feature_chain.get<vk::PhysicalDeviceFeatures2>(),
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queueCreateInfo,
+        .queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size()),
+        .pQueueCreateInfos = queueCreateInfos.data(),
         .enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size()),
         .ppEnabledExtensionNames = deviceExtensions.data()};
 
@@ -442,7 +550,228 @@ private:
 
   // retrieve the graphics queue we requested
   void retrieveGraphicsQueue() {
-    graphicsQueue = vk::raii::Queue(device, graphicsQueueFamilyIndex, 0);
+    graphicsQueue =
+        vk::raii::Queue(device, *queueFamilyIndices.graphicsFamily, 0);
+    presentationQueue =
+        vk::raii::Queue(device, *queueFamilyIndices.presentFamily, 0);
+  }
+
+  void createSurface() {
+    VkSurfaceKHR rawSurface = VK_NULL_HANDLE;
+
+    if (glfwCreateWindowSurface(*instance, window, nullptr, &rawSurface) !=
+        VK_SUCCESS) {
+      throw std::runtime_error("failed to create window surface");
+    }
+
+    surface = vk::raii::SurfaceKHR(instance, rawSurface);
+  }
+
+  /// swap chain
+  SwapChainSupportDetails
+  querySwapChainSupport(const vk::raii::PhysicalDevice &gpu) {
+    SwapChainSupportDetails details;
+    details.capabilities = gpu.getSurfaceCapabilitiesKHR(*surface);
+    details.formats = gpu.getSurfaceFormatsKHR(*surface);
+    details.presentModes = gpu.getSurfacePresentModesKHR(*surface);
+
+    return details;
+  }
+
+  // a choose surface format
+  vk::SurfaceFormatKHR chooseSwapSurfaceFormat(
+      const std::vector<vk::SurfaceFormatKHR> &availableFormats) {
+    if (availableFormats.empty()) {
+      throw std::runtime_error("No surface formats available");
+    }
+    for (const auto &availableFormat : availableFormats) {
+      // sRGB encoding
+      if (availableFormat.format == vk::Format::eB8G8R8A8Srgb &&
+          availableFormat.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear) {
+        return availableFormat;
+      }
+    }
+    return availableFormats.front();
+  }
+
+  vk::PresentModeKHR
+  chooseSwapPresentMode(const std::vector<vk::PresentModeKHR> &availableModes) {
+    for (const auto &availableMode : availableModes) {
+      // mailbox is a variation of fifo, Instead of blocking the application
+      // when the queue is full, the images that are already queued are simply
+      // replaced with the newer ones, this can reduce presentation latency
+      if (availableMode == vk::PresentModeKHR::eMailbox) {
+        return availableMode;
+      }
+    }
+    // fallback to fifo, guaranteed to be available/supported
+    return vk::PresentModeKHR::eFifo;
+  }
+
+  // choose swapchain extent -> extent is the resolution of the swap chain
+  // images e.g 800x160
+  vk::Extent2D
+  chooseSwapExtent(const vk::SurfaceCapabilitiesKHR &capabilities) {
+    if (capabilities.currentExtent.width !=
+        std::numeric_limits<uint32_t>::max()) {
+      return capabilities.currentExtent;
+    }
+
+    int frameBufferWidth = 0;
+    int frameBufferHeight = 0;
+
+    glfwGetFramebufferSize(window, &frameBufferWidth, &frameBufferHeight);
+    if (frameBufferHeight <= 0 || frameBufferWidth <= 0) {
+      throw std::runtime_error("invalid framebuffer dimensions");
+    }
+
+    return vk::Extent2D{
+        .width = std::clamp(static_cast<uint32_t>(frameBufferWidth),
+                            capabilities.minImageExtent.width,
+                            capabilities.maxImageExtent.width),
+        .height = std::clamp(static_cast<uint32_t>(frameBufferHeight),
+                             capabilities.minImageExtent.height,
+                             capabilities.maxImageExtent.height)};
+  }
+
+  // create the swapchain
+  void createSwapChain() {
+    SwapChainSupportDetails swapChainSupport =
+        querySwapChainSupport(physicalDevice);
+    if (swapChainSupport.formats.empty() ||
+        swapChainSupport.presentModes.empty()) {
+      throw std::runtime_error(
+          "Swapchain has no usable surface formats or presentation modes");
+    }
+
+    vk::SurfaceFormatKHR surfaceFormat =
+        chooseSwapSurfaceFormat(swapChainSupport.formats);
+
+    vk::PresentModeKHR presentMode =
+        chooseSwapPresentMode(swapChainSupport.presentModes);
+
+    vk::Extent2D extent = chooseSwapExtent(swapChainSupport.capabilities);
+
+    // choose number of swapchain images, requesting one more image than the
+    // minimum
+    //  gives the presentation system another image to work with, potentially
+    //  reducing situations where rendering must wait for an image to become
+    //  available, double/triple buffering kinda thing
+    uint32_t imageCount = swapChainSupport.capabilities.minImageCount + 1;
+
+    if (swapChainSupport.capabilities.maxImageCount > 0 &&
+        imageCount > swapChainSupport.capabilities.maxImageCount) {
+
+      imageCount = swapChainSupport.capabilities.maxImageCount;
+    }
+
+    if (!(swapChainSupport.capabilities.supportedUsageFlags &
+          vk::ImageUsageFlagBits::eColorAttachment)) {
+      throw std::runtime_error(
+          "Surface does not support color attachment usage");
+    }
+
+    // Determine whether graphics and presentation use different families.
+    std::array<uint32_t, 2> queueFamilyIndicesArray = {
+        *queueFamilyIndices.graphicsFamily, *queueFamilyIndices.presentFamily};
+
+    bool separateQueueFamilies =
+        queueFamilyIndices.graphicsFamily != queueFamilyIndices.presentFamily;
+
+    vk::SharingMode sharingMode = separateQueueFamilies
+                                      ? vk::SharingMode::eConcurrent
+                                      : vk::SharingMode::eExclusive;
+
+    uint32_t queueFamilyIndexCount = separateQueueFamilies ? 2 : 0;
+
+    const uint32_t *queueFamilyIndicesPointer =
+        separateQueueFamilies ? queueFamilyIndicesArray.data() : nullptr;
+
+    // Select a supported composite alpha mode.
+    vk::CompositeAlphaFlagBitsKHR compositeAlpha =
+        vk::CompositeAlphaFlagBitsKHR::eOpaque;
+
+    const std::array<vk::CompositeAlphaFlagBitsKHR, 4>
+        compositeAlphaCandidates = {
+            vk::CompositeAlphaFlagBitsKHR::eOpaque,
+            vk::CompositeAlphaFlagBitsKHR::ePreMultiplied,
+            vk::CompositeAlphaFlagBitsKHR::ePostMultiplied,
+            vk::CompositeAlphaFlagBitsKHR::eInherit};
+
+    bool foundCompositeAlpha = false;
+
+    for (auto candidate : compositeAlphaCandidates) {
+      if (swapChainSupport.capabilities.supportedCompositeAlpha & candidate) {
+
+        compositeAlpha = candidate;
+        foundCompositeAlpha = true;
+        break;
+      }
+    }
+
+    if (!foundCompositeAlpha) {
+      throw std::runtime_error("No supported composite alpha mode");
+    }
+
+    vk::SwapchainCreateInfoKHR createInfo{
+        .surface = *surface,
+        .minImageCount = imageCount,
+        .imageFormat = surfaceFormat.format,
+        .imageColorSpace = surfaceFormat.colorSpace,
+        .imageExtent = extent,
+        .imageArrayLayers = 1,
+        .imageUsage = vk::ImageUsageFlagBits::eColorAttachment,
+        .imageSharingMode = sharingMode,
+        .queueFamilyIndexCount = queueFamilyIndexCount,
+        .pQueueFamilyIndices = queueFamilyIndicesPointer,
+        .preTransform = swapChainSupport.capabilities.currentTransform,
+        .compositeAlpha = compositeAlpha,
+        .presentMode = presentMode,
+        .clipped = VK_TRUE,
+        .oldSwapchain = nullptr};
+
+    swapChain = vk::raii::SwapchainKHR(device, createInfo);
+
+    // Retrieve the images belonging to the swapchain.
+    swapChainImages = swapChain.getImages();
+
+    // Remember the choices we made.
+    swapChainSurfaceFormat = surfaceFormat;
+    swapChainExtent = extent;
+
+    std::cout << "Swapchain created successfully\n";
+    std::cout << "Image count: " << swapChainImages.size() << '\n';
+    std::cout << "Extent: " << swapChainExtent.width << " x "
+              << swapChainExtent.height << '\n';
+  }
+
+  void createImageViews() {
+    swapChainImageViews.clear();
+
+    for (vk::Image image : swapChainImages) {
+      vk::ImageViewCreateInfo createInfo{
+          .image = image,
+          .viewType = vk::ImageViewType::e2D,
+          .format = swapChainSurfaceFormat.format,
+
+          .components =
+              vk::ComponentMapping{.r = vk::ComponentSwizzle::eIdentity,
+                                   .g = vk::ComponentSwizzle::eIdentity,
+                                   .b = vk::ComponentSwizzle::eIdentity,
+                                   .a = vk::ComponentSwizzle::eIdentity},
+
+          .subresourceRange = vk::ImageSubresourceRange{
+              .aspectMask = vk::ImageAspectFlagBits::eColor,
+              .baseMipLevel = 0,
+              .levelCount = 1,
+              .baseArrayLayer = 0,
+              .layerCount = 1}};
+
+      swapChainImageViews.emplace_back(device, createInfo);
+    }
+
+    std::cout << "Created " << swapChainImageViews.size()
+              << " swapchain image views\n";
   }
 };
 
