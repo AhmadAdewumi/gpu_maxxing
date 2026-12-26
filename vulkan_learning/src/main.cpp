@@ -1,11 +1,17 @@
+#define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 
 // TO use C++ 20 designated initializers for vulkan structures, must be defined
 // before including the vulkan-hpp headers
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <fstream>
+#include <ios>
 #include <limits>
 #include <optional>
+#include <ostream>
+#include <string>
 #include <sys/types.h>
-#define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 
 #include <cstdint>
 #include <cstring>
@@ -22,6 +28,8 @@
 #include <exception>
 #include <iostream>
 #include <stdexcept>
+
+// static constexpr const char* SHADER_SPV_PATH = "build/slang.spv";
 
 // RAII wrapper
 // GLFW -- window management
@@ -121,6 +129,12 @@ private:
   vk::raii::Device device =
       nullptr; // logical device to interface with our selected physical device
 
+  // shader resources
+  vk::raii::ShaderModule shaderModule = nullptr;
+  // shader stage creation for the 2 entry points vertMain and fragMain
+  // using array coz it's known at compile time and it's fixed size
+  std::array<vk::PipelineShaderStageCreateInfo, 2> shaderStages{};
+
   // queues
   vk::raii::Queue graphicsQueue =
       nullptr; // a queue is where we submit gpu work( capabilities classes:
@@ -150,6 +164,23 @@ private:
 
   // index of queue family we wanna use for graphics operation
   // uint32_t graphicsQueueFamilyIndex = 0;
+
+  // graphics pipeline layout
+  vk::raii::PipelineLayout pipelineLayout = nullptr;
+  vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
+  vk::PipelineInputAssemblyStateCreateInfo inputAssembly{};
+  vk::PipelineViewportStateCreateInfo viewportState{};
+  vk::PipelineRasterizationStateCreateInfo rasterizer{};
+  vk::PipelineMultisampleStateCreateInfo multisampling{};
+  vk::PipelineColorBlendAttachmentState
+      colorBlendAttachment{}; // blending for an individual color attachment
+  vk::PipelineColorBlendStateCreateInfo
+      colorBlending{}; // overall blending config
+  std::array<vk::DynamicState, 2> dynamicStates{};
+  vk::PipelineDynamicStateCreateInfo dynamicState{};
+
+  // graphics pipeline
+  vk::raii::Pipeline graphicsPipeline = nullptr;
 
   struct SwapChainSupportDetails {
     vk::SurfaceCapabilitiesKHR capabilities; // what image dimensions, counts
@@ -189,6 +220,16 @@ private:
 
     createSwapChain();
     createImageViews();
+
+    createShaderModules();
+    createShaderStages();
+
+    // stage 1: prepare graphics pipeline config
+    createPipelineLayout();
+    createFixedFunctionState();
+
+    // stage 2: assemble and create pipeline
+    createGraphicsPipeline();
   }
 
   void mainLoop() {
@@ -772,6 +813,183 @@ private:
 
     std::cout << "Created " << swapChainImageViews.size()
               << " swapchain image views\n";
+  }
+
+  // function to read the SPIR-V file
+  static std::vector<uint32_t> readFile(const std::string &filename) {
+    // open file in binary mode and place cursor at the end
+    std::ifstream file(filename, std::ios::ate | std::ios::binary);
+
+    if (!file.is_open()) {
+      throw std::runtime_error("failed to open shader file: " + filename);
+    }
+
+    const std::streamsize file_size = file.tellg();
+
+    if (file_size <= 0) {
+      throw std::runtime_error("shader file is empty/invalid file_size: " +
+                               filename);
+    }
+
+    // spir-v must contain 32 bit words
+    if (file_size % sizeof(uint32_t) != 0) {
+      throw std::runtime_error("SPIR-V file size is not divisible by 4");
+    }
+
+    // alloc enough 32 bits(4 bytes) word to accomodate the binary
+    std::vector<uint32_t> buffer(static_cast<std::size_t>(file_size) /
+                                 sizeof(uint32_t));
+
+    std::clog << "spir-v buffer size is: " << buffer.size() << std::endl;
+
+    // move cursor back to the beginning
+    file.seekg(0, std::ios::beg);
+
+    // read binary into buffer, buffer.data() returns uint32_t* but
+    // std::ifstream::read expects char*
+    file.read(reinterpret_cast<char *>(buffer.data()), file_size);
+    if (!file) {
+      throw std::runtime_error("failed to read shader file: " + filename);
+    }
+
+    return buffer;
+  }
+
+  // create shader module, it will contain the compiled shader code in SPIR-V
+  // form, that is what we will reference when creating the graphics pipeline
+  [[nodiscard]]
+  vk::raii::ShaderModule
+  createShaderModule(const std::vector<uint32_t> &shader_code) const {
+    vk::ShaderModuleCreateInfo createInfo{.codeSize = shader_code.size() *
+                                                      sizeof(uint32_t),
+                                          .pCode = shader_code.data()};
+
+    return vk::raii::ShaderModule(device, createInfo);
+  }
+
+  // load and create shader module
+  void createShaderModules() {
+    // read compiled spir-v binary into memory
+    auto shader_code = readFile(SHADER_SPV_PATH);
+    shaderModule = createShaderModule(shader_code);
+    std::cout << "shader module created successfully\n";
+  }
+
+  void createShaderStages() {
+    shaderStages = {{{.stage = vk::ShaderStageFlagBits::eVertex,
+                      .module = *shaderModule,
+                      .pName = "vertMain"},
+                     {.stage = vk::ShaderStageFlagBits::eFragment,
+                      .module = *shaderModule,
+                      .pName = "fragMain"}}};
+  }
+
+  // describes how shaders access resources
+  void createPipelineLayout() {
+    vk::PipelineLayoutCreateInfo createInfo{};
+
+    pipelineLayout = vk::raii::PipelineLayout(device, createInfo);
+  }
+
+  void createFixedFunctionState() {
+
+    /// vertex-input --> describes how vertex data enters the pipeline
+    /// we are not recieving vertex data from any vertex biffer for now
+    /// our shader gets data thru SV_Vertex_ID
+    vertexInputInfo = vk::PipelineVertexInputStateCreateInfo{
+        .vertexBindingDescriptionCount = 0,
+        .pVertexBindingDescriptions = nullptr,
+        .vertexAttributeDescriptionCount = 0,
+        .pVertexAttributeDescriptions = nullptr};
+
+    // input assembly state -> interpret the vertices as geometric primitves
+    inputAssembly = vk::PipelineInputAssemblyStateCreateInfo{
+        .topology = vk::PrimitiveTopology::eTriangleList,
+        // determines whether a special index can terminate and restart input
+        // assembly
+        .primitiveRestartEnable = VK_FALSE};
+
+    // viewport(defines how coordinates are mapped into the framebuffer) and
+    // scissor
+    //  both pointers will be nullptr coz we are gonna use dynamic state
+    viewportState = vk::PipelineViewportStateCreateInfo{.viewportCount = 1,
+                                                        .pViewports = nullptr,
+                                                        .scissorCount = 1,
+                                                        .pScissors = nullptr};
+
+    // rasterization state--> converts geometric primitive into fragments
+    rasterizer = vk::PipelineRasterizationStateCreateInfo{
+        .depthClampEnable = VK_FALSE,
+        .rasterizerDiscardEnable = VK_FALSE,
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = vk::CullModeFlagBits::eNone,
+        .frontFace = vk::FrontFace::eCounterClockwise,
+        .depthBiasEnable = VK_FALSE,
+        .lineWidth = 1.0f};
+
+    // multisampling state
+    multisampling = vk::PipelineMultisampleStateCreateInfo{
+        // disabling coz e1 is simple sample state
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        .sampleShadingEnable = VK_FALSE,
+        .minSampleShading = 1.0f,
+        .pSampleMask = nullptr,
+        .alphaToCoverageEnable = VK_FALSE,
+        .alphaToOneEnable = VK_FALSE};
+
+    // color blending state
+    colorBlendAttachment = vk::PipelineColorBlendAttachmentState{
+        .blendEnable = VK_FALSE,
+        .colorWriteMask =
+            vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+            vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+
+    colorBlending = vk::PipelineColorBlendStateCreateInfo{
+        .logicOpEnable = VK_FALSE,
+        .logicOp = vk::LogicOp::eCopy,
+        .attachmentCount = 1,
+        .pAttachments = &colorBlendAttachment};
+
+    dynamicStates = {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+
+    dynamicState = vk::PipelineDynamicStateCreateInfo{
+        .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
+        .pDynamicStates = dynamicStates.data()};
+
+    std::cout << "Fixed-function state configured successfully\n";
+  }
+
+  void createGraphicsPipeline() {
+
+    vk::StructureChain<vk::GraphicsPipelineCreateInfo,
+                       // additional config for dynamic rendering
+                       vk::PipelineRenderingCreateInfo>
+        pipelineCreateInfoChain = {
+            {// shader stages
+             .stageCount = static_cast<uint32_t>(shaderStages.size()),
+             .pStages = shaderStages.data(),
+
+             // fixed func configs
+             .pVertexInputState = &vertexInputInfo,
+             .pInputAssemblyState = &inputAssembly,
+             .pViewportState = &viewportState,
+             .pRasterizationState = &rasterizer,
+             .pMultisampleState = &multisampling,
+             .pColorBlendState = &colorBlending,
+             .pDynamicState = &dynamicState,
+
+             .layout = *pipelineLayout,
+             .renderPass = nullptr},
+            {// dynamic rendering config
+             .colorAttachmentCount = 1,
+             .pColorAttachmentFormats = &swapChainSurfaceFormat.format}};
+
+    // create graphics pipeline
+    graphicsPipeline = vk::raii::Pipeline(
+        device, nullptr,
+        pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
+
+    std::cout << "Graphics pipeline created successfully\n";
   }
 };
 
