@@ -182,6 +182,22 @@ private:
   // graphics pipeline
   vk::raii::Pipeline graphicsPipeline = nullptr;
 
+  // command pool -> alloc command buffers for the graphics queue family
+  vk::raii::CommandPool commandPool = nullptr;
+
+  // command buffer -> records the commands for one frame
+  vk::raii::CommandBuffer commandBuffer = nullptr;
+
+  // semaphores (GPU to GPU synchronization)
+  // signalled by swapchain image acquisition
+  vk::raii::Semaphore imageAvailableSemaphore = nullptr;
+  // one render-finished semaphore per swapchain image
+  std::vector<vk::raii::Semaphore> renderFinishedSemaphores;
+
+  // CPU to GPU synchronization
+  // signals completion of the graphics submission
+  vk::raii::Fence drawFence = nullptr;
+
   struct SwapChainSupportDetails {
     vk::SurfaceCapabilitiesKHR capabilities; // what image dimensions, counts
                                              // and usage options are supported?
@@ -230,15 +246,40 @@ private:
 
     // stage 2: assemble and create pipeline
     createGraphicsPipeline();
+
+    createCommandPool();
+    createCommandBuffer();
+    createSyncObjects();
   }
 
   void mainLoop() {
     while (!glfwWindowShouldClose(window)) {
       glfwPollEvents();
+
+      drawFrame();
     }
+
+    device.waitIdle();
   }
 
   void cleanup() {
+    // ensure no gpu resource is still using our resources
+    device.waitIdle();
+
+    drawFence=nullptr;
+    renderFinishedSemaphores.clear();
+    imageAvailableSemaphore=nullptr;
+
+    //command resource
+    commandBuffer=nullptr;
+    commandPool=nullptr;
+    
+    //graphics pipeline resources
+    graphicsPipeline=nullptr;
+    pipelineLayout=nullptr;
+    shaderModule=nullptr;
+
+    
     swapChainImageViews.clear();
 
     swapChainImages.clear();
@@ -482,6 +523,15 @@ private:
         feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     const auto &features13 =
         feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+
+    if (!features13.dynamicRendering) {
+      return false;
+    }
+
+    if (!features13.synchronization2) {
+      return false;
+    }
+
     const auto &extendedFeatures =
         feature_chain.get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
 
@@ -570,8 +620,9 @@ private:
     feature_chain.get<vk::PhysicalDeviceVulkan11Features>()
         .shaderDrawParameters = true;
 
-    feature_chain.get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering =
-        true;
+    auto &features13 = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+    features13.dynamicRendering = true;
+    features13.synchronization2 = true;
 
     feature_chain.get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>()
         .extendedDynamicState = true;
@@ -990,6 +1041,249 @@ private:
         pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
 
     std::cout << "Graphics pipeline created successfully\n";
+  }
+
+  void createCommandPool() {
+    vk::CommandPoolCreateInfo poolInfo{
+        .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+        .queueFamilyIndex = *queueFamilyIndices.graphicsFamily};
+    commandPool = vk::raii::CommandPool(device, poolInfo);
+
+    std::cout << "command pool created successfully\n";
+  }
+
+  /*
+   * - ePrimary - can be submitted directly to a queue
+   * - eSecondary - cannot be submitted directly, but can be executed from a
+   * primary command buffer
+   */
+  void createCommandBuffer() {
+    vk::CommandBufferAllocateInfo allocInfo{
+        .commandPool = *commandPool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1};
+
+    vk::raii::CommandBuffers commandBuffers(device, allocInfo);
+    commandBuffer = std::move(commandBuffers.front());
+
+    std::cout << "primary command buffer allocated successfully\n";
+  }
+
+  void createSyncObjects() {
+    vk::SemaphoreCreateInfo semaphoreInfo{};
+
+    // one semaphore for image acquisition
+    imageAvailableSemaphore = vk::raii::Semaphore(device, semaphoreInfo);
+
+    // signals that rendering has finished and the swapchain image is ready for
+    // presentation a render finished semaphore for every swapchain image
+    renderFinishedSemaphores.clear();
+
+    // creste one semaphore for every image in the swapchain
+    for (std::size_t i{0}; i < swapChainImages.size(); ++i) {
+      renderFinishedSemaphores.emplace_back(device, semaphoreInfo);
+    }
+
+    vk::FenceCreateInfo fenceInfo{.flags = vk::FenceCreateFlagBits::eSignaled};
+
+    // create vulkan fence that starts in singalled state
+    drawFence = vk::raii::Fence(device, fenceInfo);
+    std::cout << "Synchronization objects created successfully\n";
+  }
+
+  void transitionImageLayout(uint32_t imageIndex, vk::ImageLayout oldLayout,
+                             vk::ImageLayout newLayout,
+                             vk::AccessFlags2 srcAccessMask,
+                             vk::AccessFlags2 dstAccessMask,
+                             vk::PipelineStageFlags2 srcStageMask,
+                             vk::PipelineStageFlags2 dstStageMask) {
+    vk::ImageMemoryBarrier2 barrier{
+        .srcStageMask = srcStageMask,
+        .srcAccessMask = srcAccessMask,
+
+        .dstStageMask = dstStageMask,
+        .dstAccessMask = dstAccessMask,
+
+        .oldLayout = oldLayout,
+        .newLayout = newLayout,
+
+        // We are not transferring ownership between queue families
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+
+        // which image are we transitioning
+        .image = swapChainImages[imageIndex],
+        // an image can contain multiple mipmap levels, array layers and aspects
+        //  this specifywhich portion of the image this barrier applies to
+        .subresourceRange{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                          .baseMipLevel = 0,
+                          .levelCount = 1,
+                          .baseArrayLayer = 0,
+                          .layerCount = 1}};
+
+    vk::DependencyInfo dependencyInfo{.dependencyFlags = {},
+                                      .imageMemoryBarrierCount = 1,
+                                      .pImageMemoryBarriers = &barrier};
+
+    commandBuffer.pipelineBarrier2(dependencyInfo);
+  }
+
+  void recordCommandBuffer(uint32_t imageIndex) {
+    commandBuffer.reset();
+
+    commandBuffer.begin({});
+    // transition swapchain image for rendering
+    transitionImageLayout(imageIndex, vk::ImageLayout::eUndefined,
+                          vk::ImageLayout::eColorAttachmentOptimal,
+                          // no previous contents need to be preserved
+                          {}, vk::AccessFlagBits2::eColorAttachmentWrite,
+                          // no previous operation needs to be waited on, for
+                          // the discarded contents
+                          vk::PipelineStageFlagBits2::eNone,
+                          vk::PipelineStageFlagBits2::eColorAttachmentOutput);
+
+    // color attachment description
+    vk::ClearValue clearValue{};
+    clearValue.color =
+        vk::ClearColorValue(std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f});
+
+    vk::RenderingAttachmentInfo colorAttachmentInfo{
+        .imageView = *swapChainImageViews[imageIndex],
+        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .loadOp = vk::AttachmentLoadOp::eClear,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+        .clearValue = clearValue};
+
+    // rendering area description
+    vk::RenderingInfo renderingInfo{
+        .renderArea = vk::Rect2D{.offset{0, 0}, .extent = swapChainExtent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &colorAttachmentInfo};
+
+    /// begin dynamic rendering
+    commandBuffer.beginRendering(renderingInfo);
+
+    // viewport config
+    vk::Viewport viewport{.x = 0.0f,
+                          .y = 0.0f,
+                          .width = static_cast<float>(swapChainExtent.width),
+                          .height = static_cast<float>(swapChainExtent.height),
+                          .minDepth = 0.0f,
+                          .maxDepth = 1.0f};
+
+    commandBuffer.setViewport(0, viewport);
+
+    // scissor config
+    vk::Rect2D scissor{.offset = {0, 0}, .extent = swapChainExtent};
+
+    commandBuffer.setScissor(0, scissor);
+
+    // bind graphics pipeline
+    commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                               *graphicsPipeline);
+
+    // draw triangle (we process 3 vertices and have one inctance)
+    commandBuffer.draw(3, 1, 0, 0);
+
+    // finish dynamic rendering
+    commandBuffer.endRendering();
+
+    // transition image for presentation
+    transitionImageLayout(
+        imageIndex, vk::ImageLayout::eColorAttachmentOptimal,
+        vk::ImageLayout::ePresentSrcKHR,
+
+        // prev operation wrote color attachment data
+        vk::AccessFlagBits2::eColorAttachmentWrite,
+
+        // presentation does not use a Vulkan shader access mask
+        {},
+
+        // Wait for color attachment writes.
+        vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+
+        // No further Vulkan pipeline stage is required here.
+        vk::PipelineStageFlagBits2::eNone);
+
+    // finish recording
+    commandBuffer.end();
+  }
+
+  void drawFrame() {
+    // we wait for any prev execution or submission
+    vk::Result fenceResult =
+        device.waitForFences(*drawFence, VK_TRUE, UINT64_MAX);
+    if (fenceResult != vk::Result::eSuccess) {
+      throw std::runtime_error("failed to wait for draw fence");
+    }
+
+    // acwuire availbale swapchain image [structured bindin]
+    auto [acquireResult, imageIndex] = swapChain.acquireNextImage(
+        UINT64_MAX, *imageAvailableSemaphore, nullptr);
+
+    if (acquireResult == vk::Result::eErrorOutOfDateKHR) {
+      throw std::runtime_error(
+          "Swapchain is out of date; recreation is not implemented yet");
+    }
+
+    if (acquireResult != vk::Result::eSuccess &&
+        acquireResult != vk::Result::eSuboptimalKHR) {
+      throw std::runtime_error("Failed to acquire swapchain image");
+    }
+
+    // resetting fence before submitting new gpu work
+    device.resetFences(*drawFence);
+    // record commands for acquired image
+    recordCommandBuffer(imageIndex);
+
+    // prepare graphics queue subission
+    vk::Semaphore waitSemaphores[] = {*imageAvailableSemaphore};
+
+    vk::PipelineStageFlags waitStages[] = {
+        vk::PipelineStageFlagBits::eColorAttachmentOutput};
+
+    vk::CommandBuffer commandBuffers[] = {*commandBuffer};
+
+    vk::Semaphore signalSemaphores[] = {*renderFinishedSemaphores[imageIndex]
+
+    };
+
+    vk::SubmitInfo submitInfo{.waitSemaphoreCount = 1,
+                              .pWaitSemaphores = waitSemaphores,
+
+                              .pWaitDstStageMask = waitStages,
+
+                              .commandBufferCount = 1,
+                              .pCommandBuffers = commandBuffers,
+
+                              .signalSemaphoreCount = 1,
+                              .pSignalSemaphores = signalSemaphores};
+
+    // submit command buffer
+    graphicsQueue.submit(submitInfo, *drawFence);
+
+    // prepare presetaion
+    vk::SwapchainKHR swapChains[] = {*swapChain};
+
+    uint32_t imageIndices[] = {imageIndex};
+
+    vk::Semaphore presentWaitSemaphores[] = {
+        *renderFinishedSemaphores[imageIndex]};
+
+    vk::PresentInfoKHR presentInfo{.waitSemaphoreCount = 1,
+                                   .pWaitSemaphores = presentWaitSemaphores,
+
+                                   .swapchainCount = 1,
+                                   .pSwapchains = swapChains,
+
+                                   .pImageIndices = imageIndices};
+
+    vk::Result presentResult = presentationQueue.presentKHR(presentInfo);
+    if (presentResult != vk::Result::eSuccess &&
+        presentResult != vk::Result::eSuboptimalKHR) {
+      throw std::runtime_error("failed to present swapchain image");
+    }
   }
 };
 
