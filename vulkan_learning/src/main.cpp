@@ -334,7 +334,7 @@ private:
     commandBuffers.clear();
     commandPool = nullptr;
 
-    //buffer destroyed before freeing memory
+    // buffer destroyed before freeing memory
     vertexBuffer = nullptr;
     vertexBufferMemory = nullptr;
 
@@ -1468,37 +1468,106 @@ private:
     std::cout << "swapchain recreation completed successfully\n";
   }
 
-  void createVertexBuffer() {
+  // generic helper for buffer creation
+  std::pair<vk::raii::Buffer, vk::raii::DeviceMemory>
+  createBuffer(vk::DeviceSize size, vk::BufferUsageFlags usage,
+               vk::MemoryPropertyFlags properties) {
     vk::BufferCreateInfo bufferInfo{
         // enough space to store every vertex
-        .size = sizeof(Vertex) * vertices.size(),
-        .usage =
-            vk::BufferUsageFlagBits::eVertexBuffer,  // purpose -> vertex input
+        .size = size,
+        .usage = usage,                              // purpose -> vertex input
         .sharingMode = vk::SharingMode::eExclusive}; // used only by graphics
-                                                     // queue, so exclusive
+                                                     // queue, so, exclusive
 
-    vertexBuffer = vk::raii::Buffer(device, bufferInfo);
+    // create buffer
+    vk::raii::Buffer buffer = vk::raii::Buffer(device, bufferInfo);
 
     vk::MemoryRequirements memRequirements =
-        vertexBuffer.getMemoryRequirements();
+        buffer.getMemoryRequirements();
 
-    vk::MemoryAllocateInfo memoryAllocateInfo{
+    // mem req. query
+    vk::MemoryAllocateInfo allocInfo{
         .allocationSize = memRequirements.size,
         .memoryTypeIndex =
-            findMemoryType(memRequirements.memoryTypeBits,
-                           vk::MemoryPropertyFlagBits::eHostVisible |
-                               vk::MemoryPropertyFlagBits::eHostCoherent)};
+            findMemoryType(memRequirements.memoryTypeBits, properties)};
 
-    vertexBufferMemory = vk::raii::DeviceMemory(device, memoryAllocateInfo);
+    // alloc memory
+    vk::raii::DeviceMemory bufferMemory(device, allocInfo);
+    // bind mem
+    buffer.bindMemory(bufferMemory, 0);
 
-    // bind memory to the buffer
-    vertexBuffer.bindMemory(*vertexBufferMemory, 0);
+    // transfer ownership to the returned pair, vk::raii handles can't be
+    // copied, to avoid duplication which may lead to double free bug
+    return {std::move(buffer), std::move(bufferMemory)};
+  }
 
-    // map the memory into the app's address space so we can access it using CPU
-    // ptr, and copy the vertex data
-    void *data = vertexBufferMemory.mapMemory(0, bufferInfo.size);
-    std::memcpy(data, vertices.data(), bufferInfo.size);
-    vertexBufferMemory.unmapMemory();
+  void createVertexBuffer() {
+    const vk::DeviceSize bufferSize = sizeof(Vertex) * vertices.size();
+
+    /// cpu accessible staging buffer -> Staging buffer: Used to transfer data
+    /// from CPU-accessible memory to GPU-accessible memory
+    auto [stagingBuffer, stagingBufferMemory] =
+        createBuffer(bufferSize, vk::BufferUsageFlagBits::eTransferSrc,
+                     vk::MemoryPropertyFlagBits::eHostVisible |
+                         vk::MemoryPropertyFlagBits::eHostCoherent);
+
+    /// map staging memory -> give CPU access to vulkan memory
+    void *dataStaging = stagingBufferMemory.mapMemory(0, bufferSize);
+
+    // copy vertex data into staging buffer -> put vertex data into the cpu mem
+    std::memcpy(dataStaging, vertices.data(), bufferSize);
+
+    // unmpa staging memory -> release the CPU mapping
+    stagingBufferMemory.unmapMemory();
+
+    // GPU oriented vertex buffer
+    auto [newVertexBuffer, newVertexBufferMemory] =
+        createBuffer(bufferSize,
+                     vk::BufferUsageFlagBits::eVertexBuffer |
+                         vk::BufferUsageFlagBits::eTransferDst,
+                     vk::MemoryPropertyFlagBits::eDeviceLocal);
+
+    vertexBuffer = std::move(newVertexBuffer);
+    vertexBufferMemory = std::move(newVertexBufferMemory);
+
+    // copy staging buffer into the final vertex buffer, can't use memcpy coz it
+    // is a CPU operation
+    copyBuffer(stagingBuffer, vertexBuffer, bufferSize);
+  }
+
+  /*srcOffset->	Where to begin reading in the source buffer
+   * dstOffset->	Where to begin writing in the destination buffer
+   * size->	Number of bytes to copy */
+  void copyBuffer(vk::raii::Buffer &sourceBuffer, vk::raii::Buffer &dstBuffer,
+                  vk::DeviceSize size) {
+    // alloc temp command buffer
+    vk::CommandBufferAllocateInfo allocInfo{
+        .commandPool = *commandPool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1};
+
+    auto allocatedCommandBuffers = device.allocateCommandBuffers(allocInfo);
+    vk::raii::CommandBuffer commandCopyBuffer =
+        std::move(allocatedCommandBuffers.front());
+
+    // begin recording
+    commandCopyBuffer.begin(
+        {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+
+    // record the buffer copy
+    commandCopyBuffer.copyBuffer(*sourceBuffer, *dstBuffer,
+                                 vk::BufferCopy{0, 0, size});
+
+    // finish recording
+    commandCopyBuffer.end();
+
+    //Submit the copy command to the graphics queue
+    graphicsQueue.submit(vk::SubmitInfo{.commandBufferCount = 1,
+                                        .pCommandBuffers = &*commandCopyBuffer},
+                         nullptr);
+
+    // Wait until the copy has completed
+    graphicsQueue.waitIdle();
   }
 
   uint32_t findMemoryType(uint32_t typeFilter,
@@ -1512,7 +1581,7 @@ private:
           (memProperties.memoryTypes[i].propertyFlags & properties) ==
           properties;
       if (memTypeIsAllowed && hasRequiredProperties) {
-        return 1;
+        return i;
       }
     }
 
