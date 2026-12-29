@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(glfw3 3.3 REQUIRED)
 find_package(Vulkan REQUIRED)
+find_package(glm CONFIG REQUIRED)
 
 find_program(SLANGC_EXECUTABLE
     NAMES slangc
@@ -65,6 +66,7 @@ target_link_libraries(vulkan_learning
     PRIVATE
     glfw
     Vulkan::Vulkan
+    glm::glm
 )
 
 target_compile_definitions(vulkan_learning

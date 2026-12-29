@@ -1,9 +1,13 @@
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
+// coz RAII functions treat eErrorOutOfDateKHR as an error and may
+// throw an exception instead of returning the result
+#define VULKAN_HPP_HANDLE_ERROR_OUT_OF_DATE_AS_SUCCESS
 
 // TO use C++ 20 designated initializers for vulkan structures, must be defined
 // before including the vulkan-hpp headers
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <fstream>
 #include <ios>
@@ -12,6 +16,7 @@
 #include <ostream>
 #include <string>
 #include <sys/types.h>
+#include <utility>
 
 #include <cstdint>
 #include <cstring>
@@ -26,10 +31,13 @@
 #include "vulkan/vulkan_raii.hpp"
 #include <cstdlib>
 #include <exception>
+#include <glm/glm.hpp>
 #include <iostream>
 #include <stdexcept>
 
 // static constexpr const char* SHADER_SPV_PATH = "build/slang.spv";
+
+constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 
 // RAII wrapper
 // GLFW -- window management
@@ -92,6 +100,31 @@ vk::DebugUtilsMessengerCreateInfoEXT makeDebugMessengerCreateInfo() {
                      //
   return createInfo;
 }
+
+struct Vertex {
+  glm::vec2 pos;
+  glm::vec3 color;
+
+  static vk::VertexInputBindingDescription getBindingDescription() {
+    return {.binding = 0,
+            .stride = sizeof(Vertex),
+            .inputRate = vk::VertexInputRate::eVertex};
+  }
+
+  static std::array<vk::VertexInputAttributeDescription, 2>
+  getAttributeDescriptions() {
+    /// shader input {inPosition, inColor}=(0,1)
+    return {{{.location = 0,
+              .binding = 0,
+              .format = vk::Format::eR32G32Sfloat,
+              .offset = offsetof(Vertex, pos)},
+
+             {.location = 1,
+              .binding = 0,
+              .format = vk::Format::eR32G32B32Sfloat,
+              .offset = offsetof(Vertex, color)}}};
+  }
+};
 
 class HelloTriangleApplication {
 public:
@@ -168,6 +201,9 @@ private:
   // graphics pipeline layout
   vk::raii::PipelineLayout pipelineLayout = nullptr;
   vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
+  vk::VertexInputBindingDescription vertexBindingDescription{};
+  std::array<vk::VertexInputAttributeDescription, 2>
+      vertexAttributeDescriptions{};
   vk::PipelineInputAssemblyStateCreateInfo inputAssembly{};
   vk::PipelineViewportStateCreateInfo viewportState{};
   vk::PipelineRasterizationStateCreateInfo rasterizer{};
@@ -186,17 +222,35 @@ private:
   vk::raii::CommandPool commandPool = nullptr;
 
   // command buffer -> records the commands for one frame
-  vk::raii::CommandBuffer commandBuffer = nullptr;
+  std::vector<vk::raii::CommandBuffer> commandBuffers;
 
   // semaphores (GPU to GPU synchronization)
   // signalled by swapchain image acquisition
-  vk::raii::Semaphore imageAvailableSemaphore = nullptr;
+  std::vector<vk::raii::Semaphore> presentCompleteSemaphores;
   // one render-finished semaphore per swapchain image
   std::vector<vk::raii::Semaphore> renderFinishedSemaphores;
 
   // CPU to GPU synchronization
   // signals completion of the graphics submission
-  vk::raii::Fence drawFence = nullptr;
+  std::vector<vk::raii::Fence> inFlightFences;
+
+  /// device buffer
+  vk::raii::Buffer vertexBuffer = nullptr;
+  vk::raii::DeviceMemory vertexBufferMemory = nullptr;
+
+  uint32_t frameIndex = 0;
+  bool framebufferResized = false;
+
+  /// interleaved storage approach
+  /// the planar approach stores by group -> like colors together and positions
+  /// together
+  const std::vector<Vertex> vertices = {{{0.0f, -0.5f}, {1.0f, 0.0f, 0.0f}},
+                                        {{0.5f, 0.5f}, {0.0f, 1.0f, 0.0f}},
+                                        {{-0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}}};
+
+  // CPU to GPU synchronization
+  // signals completion of the graphics submission
+  // vk::raii::Fence drawFence = nullptr;
 
   struct SwapChainSupportDetails {
     vk::SurfaceCapabilitiesKHR capabilities; // what image dimensions, counts
@@ -210,10 +264,15 @@ private:
 
   void initWindow() {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    // glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    // we enable window resizing
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
     window =
         glfwCreateWindow(width, height, "Vulkan Learning", nullptr, nullptr);
+
+    glfwSetWindowUserPointer(window, this);
+
     if (window == nullptr) {
       throw std::runtime_error("failed to create GLFW window");
     }
@@ -248,7 +307,8 @@ private:
     createGraphicsPipeline();
 
     createCommandPool();
-    createCommandBuffer();
+    createVertexBuffer();
+    createCommandBuffers();
     createSyncObjects();
   }
 
@@ -266,25 +326,25 @@ private:
     // ensure no gpu resource is still using our resources
     device.waitIdle();
 
-    drawFence=nullptr;
+    inFlightFences.clear();
     renderFinishedSemaphores.clear();
-    imageAvailableSemaphore=nullptr;
+    presentCompleteSemaphores.clear();
 
-    //command resource
-    commandBuffer=nullptr;
-    commandPool=nullptr;
-    
-    //graphics pipeline resources
-    graphicsPipeline=nullptr;
-    pipelineLayout=nullptr;
-    shaderModule=nullptr;
+    // command resource
+    commandBuffers.clear();
+    commandPool = nullptr;
 
-    
-    swapChainImageViews.clear();
+    //buffer destroyed before freeing memory
+    vertexBuffer = nullptr;
+    vertexBufferMemory = nullptr;
 
-    swapChainImages.clear();
+    // graphics pipeline resources
+    graphicsPipeline = nullptr;
+    pipelineLayout = nullptr;
+    shaderModule = nullptr;
 
-    swapChain = nullptr;
+    // swapchain dependent resources
+    cleanupSwapChain();
 
     surface = nullptr;
 
@@ -293,6 +353,27 @@ private:
       window = nullptr;
     }
   }
+
+  /*
+   * swapChainImageViews -> each view refers to an image belonging to old
+   * swapchain
+   *renderFinishedSemaphores-> thier count is based on old swapchain image count
+   * swapChainImages-> remove stored handles to old images
+   * swapChain-> destroy swapchain itself
+   */
+  void cleanupSwapChain() {
+    swapChainImageViews.clear();
+    renderFinishedSemaphores.clear();
+    swapChainImages.clear();
+    swapChain = nullptr;
+
+    /// same here, have to explicitly spcify the type
+    swapChainSurfaceFormat = vk::SurfaceFormatKHR{};
+    /// former swapchainExtent ={}-> ambiguity error here, ambiguous overload
+    /// for ‘operator=’, have to explicitly specify the one i want
+    swapChainExtent = vk::Extent2D{};
+  }
+
   // check validation layer availability
   void checkValidationLayerSupport() {
     const std::vector<const char *> validationLayers = {
@@ -943,15 +1024,21 @@ private:
   }
 
   void createFixedFunctionState() {
+    // describes how vertex records are arranged in memory
+    vertexBindingDescription = Vertex::getBindingDescription();
+
+    // describes the individual attributes inside each vertex
+    vertexAttributeDescriptions = Vertex::getAttributeDescriptions();
 
     /// vertex-input --> describes how vertex data enters the pipeline
     /// we are not recieving vertex data from any vertex biffer for now
     /// our shader gets data thru SV_Vertex_ID
     vertexInputInfo = vk::PipelineVertexInputStateCreateInfo{
-        .vertexBindingDescriptionCount = 0,
-        .pVertexBindingDescriptions = nullptr,
-        .vertexAttributeDescriptionCount = 0,
-        .pVertexAttributeDescriptions = nullptr};
+        .vertexBindingDescriptionCount = 1,
+        .pVertexBindingDescriptions = &vertexBindingDescription,
+        .vertexAttributeDescriptionCount =
+            static_cast<uint32_t>(vertexAttributeDescriptions.size()),
+        .pVertexAttributeDescriptions = vertexAttributeDescriptions.data()};
 
     // input assembly state -> interpret the vertices as geometric primitves
     inputAssembly = vk::PipelineInputAssemblyStateCreateInfo{
@@ -1057,37 +1144,43 @@ private:
    * - eSecondary - cannot be submitted directly, but can be executed from a
    * primary command buffer
    */
-  void createCommandBuffer() {
+  void createCommandBuffers() {
     vk::CommandBufferAllocateInfo allocInfo{
         .commandPool = *commandPool,
         .level = vk::CommandBufferLevel::ePrimary,
-        .commandBufferCount = 1};
+        .commandBufferCount = MAX_FRAMES_IN_FLIGHT};
 
-    vk::raii::CommandBuffers commandBuffers(device, allocInfo);
-    commandBuffer = std::move(commandBuffers.front());
+    commandBuffers = vk::raii::CommandBuffers(device, allocInfo);
 
     std::cout << "primary command buffer allocated successfully\n";
   }
 
   void createSyncObjects() {
+
+    assert(presentCompleteSemaphores.empty() &&
+           renderFinishedSemaphores.empty() && inFlightFences.empty());
+
     vk::SemaphoreCreateInfo semaphoreInfo{};
+    vk::FenceCreateInfo fenceInfo{.flags = vk::FenceCreateFlagBits::eSignaled};
 
     // one semaphore for image acquisition
-    imageAvailableSemaphore = vk::raii::Semaphore(device, semaphoreInfo);
+    // imageAvailableSemaphore = vk::raii::Semaphore(device, semaphoreInfo);
 
     // signals that rendering has finished and the swapchain image is ready for
     // presentation a render finished semaphore for every swapchain image
-    renderFinishedSemaphores.clear();
+    // renderFinishedSemaphores.clear();
 
     // creste one semaphore for every image in the swapchain
-    for (std::size_t i{0}; i < swapChainImages.size(); ++i) {
-      renderFinishedSemaphores.emplace_back(device, semaphoreInfo);
+    // one render finished semaphore per swapchain image, it is not defined by
+    // frameIndex, but the swapchain image index
+    createRenderFinishedSemaphores();
+
+    // one image available semaphore and one fence per frame
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+      presentCompleteSemaphores.emplace_back(device, vk::SemaphoreCreateInfo{});
+      inFlightFences.emplace_back(device, fenceInfo);
     }
 
-    vk::FenceCreateInfo fenceInfo{.flags = vk::FenceCreateFlagBits::eSignaled};
-
-    // create vulkan fence that starts in singalled state
-    drawFence = vk::raii::Fence(device, fenceInfo);
     std::cout << "Synchronization objects created successfully\n";
   }
 
@@ -1097,6 +1190,8 @@ private:
                              vk::AccessFlags2 dstAccessMask,
                              vk::PipelineStageFlags2 srcStageMask,
                              vk::PipelineStageFlags2 dstStageMask) {
+    auto &commandBuffer = commandBuffers[frameIndex];
+
     vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = srcStageMask,
         .srcAccessMask = srcAccessMask,
@@ -1129,6 +1224,8 @@ private:
   }
 
   void recordCommandBuffer(uint32_t imageIndex) {
+    auto &commandBuffer = commandBuffers[frameIndex];
+
     commandBuffer.reset();
 
     commandBuffer.begin({});
@@ -1183,8 +1280,10 @@ private:
     commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics,
                                *graphicsPipeline);
 
+    commandBuffer.bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize{0});
+
     // draw triangle (we process 3 vertices and have one inctance)
-    commandBuffer.draw(3, 1, 0, 0);
+    commandBuffer.draw(static_cast<uint32_t>(vertices.size()), 1, 0, 0);
 
     // finish dynamic rendering
     commandBuffer.endRendering();
@@ -1213,18 +1312,20 @@ private:
   void drawFrame() {
     // we wait for any prev execution or submission
     vk::Result fenceResult =
-        device.waitForFences(*drawFence, VK_TRUE, UINT64_MAX);
+        device.waitForFences(*inFlightFences[frameIndex], VK_TRUE, UINT64_MAX);
+
     if (fenceResult != vk::Result::eSuccess) {
       throw std::runtime_error("failed to wait for draw fence");
     }
 
-    // acwuire availbale swapchain image [structured bindin]
+    // acquire availbale swapchain image [structured binding]
     auto [acquireResult, imageIndex] = swapChain.acquireNextImage(
-        UINT64_MAX, *imageAvailableSemaphore, nullptr);
+        UINT64_MAX, *presentCompleteSemaphores[frameIndex], nullptr);
 
+    // if the swapchain is no longer compatible with the surface
     if (acquireResult == vk::Result::eErrorOutOfDateKHR) {
-      throw std::runtime_error(
-          "Swapchain is out of date; recreation is not implemented yet");
+      recreateSwapchain();
+      return;
     }
 
     if (acquireResult != vk::Result::eSuccess &&
@@ -1232,22 +1333,22 @@ private:
       throw std::runtime_error("Failed to acquire swapchain image");
     }
 
+    bool swapChainSubOptimal = acquireResult == vk::Result::eSuboptimalKHR;
+
     // resetting fence before submitting new gpu work
-    device.resetFences(*drawFence);
+    device.resetFences(*inFlightFences[frameIndex]);
     // record commands for acquired image
     recordCommandBuffer(imageIndex);
 
     // prepare graphics queue subission
-    vk::Semaphore waitSemaphores[] = {*imageAvailableSemaphore};
+    vk::Semaphore waitSemaphores[] = {*presentCompleteSemaphores[frameIndex]};
 
     vk::PipelineStageFlags waitStages[] = {
         vk::PipelineStageFlagBits::eColorAttachmentOutput};
 
-    vk::CommandBuffer commandBuffers[] = {*commandBuffer};
+    vk::CommandBuffer buffersToSubmit[] = {*commandBuffers[frameIndex]};
 
-    vk::Semaphore signalSemaphores[] = {*renderFinishedSemaphores[imageIndex]
-
-    };
+    vk::Semaphore signalSemaphores[] = {*renderFinishedSemaphores[imageIndex]};
 
     vk::SubmitInfo submitInfo{.waitSemaphoreCount = 1,
                               .pWaitSemaphores = waitSemaphores,
@@ -1255,13 +1356,13 @@ private:
                               .pWaitDstStageMask = waitStages,
 
                               .commandBufferCount = 1,
-                              .pCommandBuffers = commandBuffers,
+                              .pCommandBuffers = buffersToSubmit,
 
                               .signalSemaphoreCount = 1,
                               .pSignalSemaphores = signalSemaphores};
 
     // submit command buffer
-    graphicsQueue.submit(submitInfo, *drawFence);
+    graphicsQueue.submit(submitInfo, *inFlightFences[frameIndex]);
 
     // prepare presetaion
     vk::SwapchainKHR swapChains[] = {*swapChain};
@@ -1280,10 +1381,142 @@ private:
                                    .pImageIndices = imageIndices};
 
     vk::Result presentResult = presentationQueue.presentKHR(presentInfo);
-    if (presentResult != vk::Result::eSuccess &&
-        presentResult != vk::Result::eSuboptimalKHR) {
-      throw std::runtime_error("failed to present swapchain image");
+
+    // std::cout << "presentation result: " << vk::to_string(presentResult)
+    //           << '\n';
+
+    // does swapchain need recreation?
+    bool shouldRecreateSwapchain =
+        swapChainSubOptimal || presentResult == vk::Result::eSuboptimalKHR ||
+        presentResult == vk::Result::eErrorOutOfDateKHR || framebufferResized;
+
+    if (shouldRecreateSwapchain) {
+      framebufferResized = false;
+      recreateSwapchain();
+    } else if (presentResult != vk::Result::eSuccess) {
+      throw std::runtime_error("failed to present swapchain image: " +
+                               vk::to_string(presentResult));
     }
+
+    // advcance to next frame resource
+    frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
+  }
+
+  static void framebufferResizeCallback(GLFWwindow *window, int width,
+                                        int height) {
+    auto *app = reinterpret_cast<HelloTriangleApplication *>(
+        glfwGetWindowUserPointer(window));
+
+    app->framebufferResized = true;
+  }
+
+  /*
+   * out of the 2 semaphores we currently have (present and render), only
+   * renderFinishedSemaphores need to be recreated when the swapchain image
+   * count changes because it is the one associated with swapchain(imageIndex)
+   * while the presentation is associated with frameIndex
+   */
+  void createRenderFinishedSemaphores() {
+    assert(renderFinishedSemaphores.empty());
+    vk::SemaphoreCreateInfo semaphoreInfo{};
+
+    for (std::size_t i{0}; i < swapChainImages.size(); ++i) {
+      renderFinishedSemaphores.emplace_back(device, semaphoreInfo);
+    }
+
+    std::cout << "Created " << renderFinishedSemaphores.size()
+              << " render finished semaphores\n";
+  }
+
+  void recreateSwapchain() {
+    // minimized window can have a zero sized buffer
+    // and the curr chooseSwapExtent() rejects it
+    int framebufferWidth = 0;
+    int framebufferHeight = 0;
+
+    glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+
+    // we wait until the framebuffer has a valid size or the windo closes
+    while ((framebufferWidth == 0 || framebufferHeight == 0) &&
+           !glfwWindowShouldClose(window)) {
+      glfwWaitEvents();
+
+      glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+    }
+
+    // if app is closed while minimized
+    if (glfwWindowShouldClose(window)) {
+      return;
+    }
+
+    // remeber old fromat as our graphics pipeline depends on it
+    const vk::Format oldFormat = swapChainSurfaceFormat.format;
+    // ensure no gpu ops is still holding on to resources
+    device.waitIdle();
+
+    // swapchain dependants
+    cleanupSwapChain();
+    createSwapChain(); // create new swapchain according to new config
+    createImageViews();
+    createRenderFinishedSemaphores();
+    // dynamic rendering depends on the swapchain color format, we recreate if
+    // only the format has changed
+    if (oldFormat != swapChainSurfaceFormat.format) {
+      graphicsPipeline = nullptr;
+      createGraphicsPipeline();
+    }
+    std::cout << "swapchain recreation completed successfully\n";
+  }
+
+  void createVertexBuffer() {
+    vk::BufferCreateInfo bufferInfo{
+        // enough space to store every vertex
+        .size = sizeof(Vertex) * vertices.size(),
+        .usage =
+            vk::BufferUsageFlagBits::eVertexBuffer,  // purpose -> vertex input
+        .sharingMode = vk::SharingMode::eExclusive}; // used only by graphics
+                                                     // queue, so exclusive
+
+    vertexBuffer = vk::raii::Buffer(device, bufferInfo);
+
+    vk::MemoryRequirements memRequirements =
+        vertexBuffer.getMemoryRequirements();
+
+    vk::MemoryAllocateInfo memoryAllocateInfo{
+        .allocationSize = memRequirements.size,
+        .memoryTypeIndex =
+            findMemoryType(memRequirements.memoryTypeBits,
+                           vk::MemoryPropertyFlagBits::eHostVisible |
+                               vk::MemoryPropertyFlagBits::eHostCoherent)};
+
+    vertexBufferMemory = vk::raii::DeviceMemory(device, memoryAllocateInfo);
+
+    // bind memory to the buffer
+    vertexBuffer.bindMemory(*vertexBufferMemory, 0);
+
+    // map the memory into the app's address space so we can access it using CPU
+    // ptr, and copy the vertex data
+    void *data = vertexBufferMemory.mapMemory(0, bufferInfo.size);
+    std::memcpy(data, vertices.data(), bufferInfo.size);
+    vertexBufferMemory.unmapMemory();
+  }
+
+  uint32_t findMemoryType(uint32_t typeFilter,
+                          vk::MemoryPropertyFlags properties) {
+    vk::PhysicalDeviceMemoryProperties memProperties =
+        physicalDevice.getMemoryProperties();
+
+    for (uint32_t i{0}; i < memProperties.memoryTypeCount; ++i) {
+      const bool memTypeIsAllowed = (typeFilter & (1u << i)) != 0;
+      const bool hasRequiredProperties =
+          (memProperties.memoryTypes[i].propertyFlags & properties) ==
+          properties;
+      if (memTypeIsAllowed && hasRequiredProperties) {
+        return 1;
+      }
+    }
+
+    throw std::runtime_error("failed to find suitable memory type");
   }
 };
 

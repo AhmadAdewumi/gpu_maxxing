@@ -1,28 +1,32 @@
 
-// define vertex position
-static const  float2 positions[3] = float2[](float2(0.0, -0.5), float2(0.5, 0.5), float2(-0.5, 0.5));
-
-// vertex colors
-static const float3 colors[3] = float3[](float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, 0.0, 1.0));
-
-struct VertexOutput
+struct VSInput
 {
-    float3 color : COLOR; // user defined semantic binding
-    float4 sv_position : SV_Position;
+    [[vk::location(0)]]
+    float2 inPosition;
+    
+    [[vk::location(1)]]
+    float3 inColor;
+};
+
+struct VSOutput
+{
+    float4 pos : SV_Position;
+    float3 color;
 };
 
 [shader("vertex")]
-VertexOutput vertMain(uint vid: SV_VertexID) {
-    VertexOutput output;
+VSOutput vertMain(VSInput input)
+{
+    VSOutput output;
 
-    output.sv_position = float4(positions[vid], 0.0, 1.0);
-    output.color = colors[vid];
+    output.pos = float4(input.inPosition, 0.0, 1.0);
+    output.color = input.inColor;
 
     return output;
 }
 
 [shader("fragment")]
-float4 fragMain(VertexOutput invert) : SV_Target {
-    float3 color = invert.color;
-    return float4(color, 1.0);
+float4 fragMain(VSOutput vertexIn) : SV_Target
+{
+    return float4(vertexIn.color, 1.0);
 }
