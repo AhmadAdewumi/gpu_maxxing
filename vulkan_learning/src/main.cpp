@@ -1,17 +1,21 @@
+#include <glm/ext/vector_float2.hpp>
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 // coz RAII functions treat eErrorOutOfDateKHR as an error and may
 // throw an exception instead of returning the result
 #define VULKAN_HPP_HANDLE_ERROR_OUT_OF_DATE_AS_SUCCESS
+#define STB_IMAGE_IMPLEMENTATION
 
 // TO use C++ 20 designated initializers for vulkan structures, must be defined
 // before including the vulkan-hpp headers
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <ios>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -28,10 +32,16 @@
 #include <vulkan/vulkan_structs.hpp>
 
 #include "GLFW/glfw3.h"
+#include "stb/stb_image.h"
 #include "vulkan/vulkan_raii.hpp"
 #include <cstdlib>
 #include <exception>
+#include <glm/ext/matrix_clip_space.hpp>
+#include <glm/ext/matrix_float4x4.hpp>
+#include <glm/ext/vector_float3.hpp>
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/trigonometric.hpp>
 #include <iostream>
 #include <stdexcept>
 
@@ -104,6 +114,7 @@ vk::DebugUtilsMessengerCreateInfoEXT makeDebugMessengerCreateInfo() {
 struct Vertex {
   glm::vec2 pos;
   glm::vec3 color;
+  glm::vec2 texCoord;
 
   static vk::VertexInputBindingDescription getBindingDescription() {
     return {.binding = 0,
@@ -111,7 +122,7 @@ struct Vertex {
             .inputRate = vk::VertexInputRate::eVertex};
   }
 
-  static std::array<vk::VertexInputAttributeDescription, 2>
+  static std::array<vk::VertexInputAttributeDescription, 3>
   getAttributeDescriptions() {
     /// shader input {inPosition, inColor}=(0,1)
     return {{{.location = 0,
@@ -122,7 +133,12 @@ struct Vertex {
              {.location = 1,
               .binding = 0,
               .format = vk::Format::eR32G32B32Sfloat,
-              .offset = offsetof(Vertex, color)}}};
+              .offset = offsetof(Vertex, color)},
+
+             {.location = 2,
+              .binding = 0,
+              .format = vk::Format::eR32G32Sfloat,
+              .offset = offsetof(Vertex, texCoord)}}};
   }
 };
 
@@ -198,11 +214,13 @@ private:
   // index of queue family we wanna use for graphics operation
   // uint32_t graphicsQueueFamilyIndex = 0;
 
+  vk::raii::DescriptorSetLayout descriptorSetLayout = nullptr;
+
   // graphics pipeline layout
   vk::raii::PipelineLayout pipelineLayout = nullptr;
   vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
   vk::VertexInputBindingDescription vertexBindingDescription{};
-  std::array<vk::VertexInputAttributeDescription, 2>
+  std::array<vk::VertexInputAttributeDescription, 3>
       vertexAttributeDescriptions{};
   vk::PipelineInputAssemblyStateCreateInfo inputAssembly{};
   vk::PipelineViewportStateCreateInfo viewportState{};
@@ -238,15 +256,35 @@ private:
   vk::raii::Buffer vertexBuffer = nullptr;
   vk::raii::DeviceMemory vertexBufferMemory = nullptr;
 
+  vk::raii::Buffer indexBuffer = nullptr; // position and color records
+  vk::raii::DeviceMemory indexBufferMemory = nullptr; // image vertex references
+
+  vk::raii::DescriptorPool descriptorPool = nullptr;
+  std::vector<vk::raii::DescriptorSet> descriptorSets;
+  // as much uniform buffers as MAX_FRAME_IN_FLIGHT
+  std::vector<vk::raii::Buffer> uniformBuffers;
+  std::vector<vk::raii::DeviceMemory>
+      uniformBuffersMemory;                 // mem bound to the uniform buffer
+  std::vector<void *> uniformBuffersMapped; // cpu ptr to write into that memory
+
+  vk::raii::Image textureImage = nullptr;
+  vk::raii::DeviceMemory textureImageMemory = nullptr;
+  vk::raii::ImageView textureImageView = nullptr;
+  vk::raii::Sampler textureSampler = nullptr;
+
   uint32_t frameIndex = 0;
   bool framebufferResized = false;
 
   /// interleaved storage approach
   /// the planar approach stores by group -> like colors together and positions
   /// together
-  const std::vector<Vertex> vertices = {{{0.0f, -0.5f}, {1.0f, 0.0f, 0.0f}},
-                                        {{0.5f, 0.5f}, {0.0f, 1.0f, 0.0f}},
-                                        {{-0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}}};
+  const std::vector<Vertex> vertices = {
+      {{-0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}},
+      {{0.5f, -0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
+      {{0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}},
+      {{-0.5f, 0.5f}, {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f}}};
+
+  const std::vector<uint16_t> indices = {0, 1, 2, 2, 3, 0};
 
   // CPU to GPU synchronization
   // signals completion of the graphics submission
@@ -262,6 +300,12 @@ private:
                       // fifo, immediate ...
   };
 
+  struct UniformBufferObject {
+    alignas(16) glm::mat4 model;
+    alignas(16) glm::mat4 view;
+    alignas(16) glm::mat4 proj;
+  };
+
   void initWindow() {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     // glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
@@ -271,11 +315,11 @@ private:
     window =
         glfwCreateWindow(width, height, "Vulkan Learning", nullptr, nullptr);
 
-    glfwSetWindowUserPointer(window, this);
-
     if (window == nullptr) {
       throw std::runtime_error("failed to create GLFW window");
     }
+
+    glfwSetWindowUserPointer(window, this);
   }
 
   void initVulkan() {
@@ -299,6 +343,8 @@ private:
     createShaderModules();
     createShaderStages();
 
+    createDescriptorSetLayout();
+
     // stage 1: prepare graphics pipeline config
     createPipelineLayout();
     createFixedFunctionState();
@@ -307,7 +353,14 @@ private:
     createGraphicsPipeline();
 
     createCommandPool();
+    createTextureImage();
+    createTextureImageView();
+    createTextureSampler();
     createVertexBuffer();
+    createIndexBuffer();
+    createUniformBuffers();
+    createDescriptorPool();
+    createDescriptorSets();
     createCommandBuffers();
     createSyncObjects();
   }
@@ -330,13 +383,30 @@ private:
     renderFinishedSemaphores.clear();
     presentCompleteSemaphores.clear();
 
+    // unmap memory for uniform buffers
+    for (auto &memory : uniformBuffersMemory) {
+      memory.unmapMemory();
+    }
+    uniformBuffersMapped.clear();
+    uniformBuffers.clear();
+    uniformBuffersMemory.clear();
+
     // command resource
     commandBuffers.clear();
     commandPool = nullptr;
 
+    indexBuffer = nullptr;
+    indexBufferMemory = nullptr;
+
     // buffer destroyed before freeing memory
     vertexBuffer = nullptr;
     vertexBufferMemory = nullptr;
+
+    textureSampler = nullptr;
+    textureImageView = nullptr;
+
+    textureImage = nullptr;
+    textureImageMemory = nullptr;
 
     // graphics pipeline resources
     graphicsPipeline = nullptr;
@@ -347,6 +417,9 @@ private:
     cleanupSwapChain();
 
     surface = nullptr;
+
+    textureImage = nullptr;
+    textureImageMemory = nullptr;
 
     if (window != nullptr) {
       glfwDestroyWindow(window);
@@ -605,6 +678,11 @@ private:
     const auto &features13 =
         feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
 
+    const auto &features2 = feature_chain.get<vk::PhysicalDeviceFeatures2>();
+    if (!features2.features.samplerAnisotropy) {
+      return false;
+    }
+
     if (!features13.dynamicRendering) {
       return false;
     }
@@ -697,6 +775,9 @@ private:
                        vk::PhysicalDeviceVulkan13Features,
                        vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>
         feature_chain;
+
+    feature_chain.get<vk::PhysicalDeviceFeatures2>()
+        .features.samplerAnisotropy = true;
 
     feature_chain.get<vk::PhysicalDeviceVulkan11Features>()
         .shaderDrawParameters = true;
@@ -918,29 +999,28 @@ private:
               << swapChainExtent.height << '\n';
   }
 
+  vk::raii::ImageView createImageView(vk::Image const &image,
+                                      vk::Format format) {
+    vk::ImageViewCreateInfo viewInfo{
+        .image = image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                             .baseMipLevel = 0,
+                             .levelCount = 1,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1}};
+
+    return vk::raii::ImageView(device, viewInfo);
+  }
+
   void createImageViews() {
-    swapChainImageViews.clear();
+    assert(swapChainImageViews.empty());
+    swapChainImageViews.reserve(swapChainImages.size());
 
     for (vk::Image image : swapChainImages) {
-      vk::ImageViewCreateInfo createInfo{
-          .image = image,
-          .viewType = vk::ImageViewType::e2D,
-          .format = swapChainSurfaceFormat.format,
-
-          .components =
-              vk::ComponentMapping{.r = vk::ComponentSwizzle::eIdentity,
-                                   .g = vk::ComponentSwizzle::eIdentity,
-                                   .b = vk::ComponentSwizzle::eIdentity,
-                                   .a = vk::ComponentSwizzle::eIdentity},
-
-          .subresourceRange = vk::ImageSubresourceRange{
-              .aspectMask = vk::ImageAspectFlagBits::eColor,
-              .baseMipLevel = 0,
-              .levelCount = 1,
-              .baseArrayLayer = 0,
-              .layerCount = 1}};
-
-      swapChainImageViews.emplace_back(device, createInfo);
+      swapChainImageViews.emplace_back(
+          createImageView(image, swapChainSurfaceFormat.format));
     }
 
     std::cout << "Created " << swapChainImageViews.size()
@@ -1018,7 +1098,10 @@ private:
 
   // describes how shaders access resources
   void createPipelineLayout() {
-    vk::PipelineLayoutCreateInfo createInfo{};
+    vk::PipelineLayoutCreateInfo createInfo{.setLayoutCount = 1,
+                                            .pSetLayouts =
+                                                &*descriptorSetLayout,
+                                            .pushConstantRangeCount = 0};
 
     pipelineLayout = vk::raii::PipelineLayout(device, createInfo);
   }
@@ -1060,7 +1143,7 @@ private:
         .depthClampEnable = VK_FALSE,
         .rasterizerDiscardEnable = VK_FALSE,
         .polygonMode = vk::PolygonMode::eFill,
-        .cullMode = vk::CullModeFlagBits::eNone,
+        .cullMode = vk::CullModeFlagBits::eBack,
         .frontFace = vk::FrontFace::eCounterClockwise,
         .depthBiasEnable = VK_FALSE,
         .lineWidth = 1.0f};
@@ -1261,13 +1344,24 @@ private:
     /// begin dynamic rendering
     commandBuffer.beginRendering(renderingInfo);
 
-    // viewport config
-    vk::Viewport viewport{.x = 0.0f,
-                          .y = 0.0f,
-                          .width = static_cast<float>(swapChainExtent.width),
-                          .height = static_cast<float>(swapChainExtent.height),
-                          .minDepth = 0.0f,
-                          .maxDepth = 1.0f};
+    // viewport config, vulkan y-axis orientation workaround, coz it is mapped
+    // positive downward, inverting the y sign (projection matrix approach),
+    // might affect..One common way to compensate is to flip the sign of the Y
+    // scaling factor in the projection matrix (ubo.proj[1][1] *= -1;). That
+    // works, but it also flips the handedness of the projection matrix, which
+    // then requires flipping frontFace wherever back-face culling is enabled,
+    // and can trip up anything downstream that assumes a standard right-handed
+    // projection
+    vk::Viewport viewport{
+        // Setting y to the full height and height to its negative flips the Y
+        // axis during the viewport transform
+        .x = 0.0f,
+        .y = static_cast<float>(swapChainExtent.height), // set y to full height
+        .width = static_cast<float>(swapChainExtent.width),
+        .height = -static_cast<float>(
+            swapChainExtent.height), //-ve reverses the y direction
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f};
 
     commandBuffer.setViewport(0, viewport);
 
@@ -1282,8 +1376,16 @@ private:
 
     commandBuffer.bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize{0});
 
+    // bind index buffer also
+    commandBuffer.bindIndexBuffer(*indexBuffer, 0, vk::IndexType::eUint16);
+
+    commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                     *pipelineLayout, 0,
+                                     *descriptorSets[frameIndex], nullptr);
+
     // draw triangle (we process 3 vertices and have one inctance)
-    commandBuffer.draw(static_cast<uint32_t>(vertices.size()), 1, 0, 0);
+    commandBuffer.drawIndexed(static_cast<uint32_t>(indices.size()), 1, 0, 0,
+                              0);
 
     // finish dynamic rendering
     commandBuffer.endRendering();
@@ -1334,6 +1436,9 @@ private:
     }
 
     bool swapChainSubOptimal = acquireResult == vk::Result::eSuboptimalKHR;
+
+    // update UBO belonging to this frame slot
+    updateUniformBuffer(frameIndex);
 
     // resetting fence before submitting new gpu work
     device.resetFences(*inFlightFences[frameIndex]);
@@ -1482,8 +1587,7 @@ private:
     // create buffer
     vk::raii::Buffer buffer = vk::raii::Buffer(device, bufferInfo);
 
-    vk::MemoryRequirements memRequirements =
-        buffer.getMemoryRequirements();
+    vk::MemoryRequirements memRequirements = buffer.getMemoryRequirements();
 
     // mem req. query
     vk::MemoryAllocateInfo allocInfo{
@@ -1535,39 +1639,48 @@ private:
     copyBuffer(stagingBuffer, vertexBuffer, bufferSize);
   }
 
+  void createIndexBuffer() {
+    const vk::DeviceSize bufferSize = sizeof(indices[0]) * indices.size();
+
+    auto [stagingBuffer, stagingBufferMemory] =
+        createBuffer(bufferSize, vk::BufferUsageFlagBits::eTransferSrc,
+                     vk::MemoryPropertyFlagBits::eHostVisible |
+                         vk::MemoryPropertyFlagBits::eHostCoherent);
+
+    // Map staging memory into CPU address space
+    void *data = stagingBufferMemory.mapMemory(0, bufferSize);
+
+    // Copy  index array into staging memory
+    std::memcpy(data, indices.data(), bufferSize);
+
+    stagingBufferMemory.unmapMemory();
+
+    auto [newIndexBuffer, newIndexBufferMemory] =
+        createBuffer(bufferSize,
+                     vk::BufferUsageFlagBits::eIndexBuffer |
+                         vk::BufferUsageFlagBits::eTransferDst,
+                     vk::MemoryPropertyFlagBits::eDeviceLocal);
+
+    // Transfer ownership
+    indexBuffer = std::move(newIndexBuffer);
+    indexBufferMemory = std::move(newIndexBufferMemory);
+
+    // Copy staging data into the final index buffer
+    copyBuffer(stagingBuffer, indexBuffer, bufferSize);
+  }
+
   /*srcOffset->	Where to begin reading in the source buffer
    * dstOffset->	Where to begin writing in the destination buffer
    * size->	Number of bytes to copy */
   void copyBuffer(vk::raii::Buffer &sourceBuffer, vk::raii::Buffer &dstBuffer,
                   vk::DeviceSize size) {
-    // alloc temp command buffer
-    vk::CommandBufferAllocateInfo allocInfo{
-        .commandPool = *commandPool,
-        .level = vk::CommandBufferLevel::ePrimary,
-        .commandBufferCount = 1};
-
-    auto allocatedCommandBuffers = device.allocateCommandBuffers(allocInfo);
-    vk::raii::CommandBuffer commandCopyBuffer =
-        std::move(allocatedCommandBuffers.front());
-
-    // begin recording
-    commandCopyBuffer.begin(
-        {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    auto commandCopyBuffer = beginSimpleTimeCommands();
 
     // record the buffer copy
     commandCopyBuffer.copyBuffer(*sourceBuffer, *dstBuffer,
                                  vk::BufferCopy{0, 0, size});
 
-    // finish recording
-    commandCopyBuffer.end();
-
-    //Submit the copy command to the graphics queue
-    graphicsQueue.submit(vk::SubmitInfo{.commandBufferCount = 1,
-                                        .pCommandBuffers = &*commandCopyBuffer},
-                         nullptr);
-
-    // Wait until the copy has completed
-    graphicsQueue.waitIdle();
+    endSingleTimeCommands(std::move(commandCopyBuffer));
   }
 
   uint32_t findMemoryType(uint32_t typeFilter,
@@ -1586,6 +1699,383 @@ private:
     }
 
     throw std::runtime_error("failed to find suitable memory type");
+  }
+
+  std::pair<vk::raii::Image, vk::raii::DeviceMemory>
+  createImage(uint32_t width, uint32_t height, vk::Format format,
+              vk::ImageTiling tiling, vk::ImageUsageFlags usage,
+              vk::MemoryPropertyFlags properties) {
+    vk::ImageCreateInfo imageInfo{.imageType = vk::ImageType::e2D,
+                                  .format = format,
+                                  .extent = {width, height, 1},
+                                  .mipLevels = 1,
+                                  .arrayLayers = 1,
+                                  .samples = vk::SampleCountFlagBits::e1,
+                                  .tiling = tiling,
+                                  .usage = usage,
+                                  .sharingMode = vk::SharingMode::eExclusive,
+                                  .initialLayout = vk::ImageLayout::eUndefined};
+
+    vk::raii::Image image(device, imageInfo);
+    vk::MemoryRequirements memRequirements = image.getMemoryRequirements();
+    vk::MemoryAllocateInfo allocInfo{
+        .allocationSize = memRequirements.size,
+        .memoryTypeIndex =
+            findMemoryType(memRequirements.memoryTypeBits, properties)};
+
+    vk::raii::DeviceMemory imageMemory(device, allocInfo);
+    image.bindMemory(imageMemory, 0);
+    return {std::move(image), std::move(imageMemory)};
+  }
+
+  void createDescriptorSetLayout() {
+    // describe the binding
+    std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
+        {{.binding = 0,
+          .descriptorType = vk::DescriptorType::eUniformBuffer,
+          .descriptorCount = 1,
+          .stageFlags = vk::ShaderStageFlagBits::eVertex},
+         {.binding = 1,
+          .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+          .descriptorCount = 1,
+          .stageFlags = vk::ShaderStageFlagBits::eFragment}}};
+
+    // put binding into description layout structure
+    vk::DescriptorSetLayoutCreateInfo layoutInfo{
+        .bindingCount = static_cast<uint32_t>(bindings.size()),
+        .pBindings = bindings.data()};
+
+    // create vulkan layout desc object
+    descriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+  }
+
+  void createUniformBuffers() {
+    // one uniform buffer for each frame slot
+    for (std::size_t i{0}; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+      vk::DeviceSize bufferSize = sizeof(UniformBufferObject);
+      auto [buffer, bufferMem] =
+          createBuffer(bufferSize, vk::BufferUsageFlagBits::eUniformBuffer,
+                       vk::MemoryPropertyFlagBits::eHostVisible |
+                           vk::MemoryPropertyFlagBits::eHostCoherent);
+      uniformBuffers.emplace_back(std::move(buffer));
+      uniformBuffersMemory.emplace_back(std::move(bufferMem));
+      // maps the memory associated with the most recently added buffer memory
+      // object
+      uniformBuffersMapped.emplace_back(
+          uniformBuffersMemory.back().mapMemory(0, bufferSize));
+    }
+  }
+
+  /*
+   * generate a new transformation every frame, write them into appropriate
+   * buffer, to make the geometry spin around
+   */
+  void updateUniformBuffer(uint32_t current_frame) {
+    static auto startTime = std::chrono::high_resolution_clock::now();
+    auto currentTime = std::chrono::high_resolution_clock::now();
+    float elapsed_time =
+        std::chrono::duration<float>(currentTime - startTime).count();
+
+    UniformBufferObject ubo{};
+
+    // rotate 90 deg per sec, rotating along z axis
+    ubo.model = glm::rotate(
+        /*identity matrix*/ glm::mat4(1.0f), elapsed_time * glm::radians(90.0f),
+        glm::vec3(0.0f, 0.0f, 1.0f));
+
+    // we look at the geometry from above at a 45 degree angle
+    ubo.view =
+        glm::lookAt(glm::vec3(2.0f, 2.0f, 2.0f), glm::vec3(0.0f, 0.0f, 0.0f),
+                    glm::vec3(0.0f, 0.0f, 1.0f));
+
+    // perspective projection, obj farther away appear smaller
+    ubo.proj = glm::perspective(
+        glm::radians(45.0f),
+        /*aspect ratio*/ static_cast<float>(swapChainExtent.width) /
+            static_cast<float>(swapChainExtent.height),
+        0.1f, 10.0f);
+
+    std::memcpy(uniformBuffersMapped[current_frame], &ubo, sizeof(ubo));
+  }
+
+  void createDescriptorPool() {
+    vk::DescriptorPoolSize poolSize{.type = vk::DescriptorType::eUniformBuffer,
+                                    .descriptorCount = MAX_FRAMES_IN_FLIGHT};
+
+    std::array<vk::DescriptorPoolSize, 2> poolSizes{
+        {{.type = vk::DescriptorType::eUniformBuffer,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT},
+         {.type = vk::DescriptorType::eCombinedImageSampler,
+          .descriptorCount = MAX_FRAMES_IN_FLIGHT}}};
+
+    vk::DescriptorPoolCreateInfo poolInfo{
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = MAX_FRAMES_IN_FLIGHT,
+        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+        .pPoolSizes = poolSizes.data()};
+
+    descriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+  }
+
+  // alloc descriptor sets from the pool
+  void createDescriptorSets() {
+    std::vector<vk::DescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT,
+                                                 *descriptorSetLayout);
+
+    // alloc descriptor sets
+    vk::DescriptorSetAllocateInfo allocInfo{
+        .descriptorPool = *descriptorPool,
+        .descriptorSetCount = static_cast<uint32_t>(layouts.size()),
+        .pSetLayouts = layouts.data()};
+
+    descriptorSets = device.allocateDescriptorSets(allocInfo);
+
+    // configure descriptor in the sets
+    for (std::size_t i{0}; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+      // UBO resource
+      //  resources for a unified buffer descriptor must be specified
+      //  here
+
+      vk::DescriptorBufferInfo bufferInfo{.buffer = *uniformBuffers[i],
+                                          .offset = 0,
+                                          .range = sizeof(UniformBufferObject)};
+
+      //(TEXTURE RESOURCE) resources for a combined image sampler structure must
+      // be specified here
+      vk::DescriptorImageInfo imageInfo{
+          .sampler = *textureSampler,
+          .imageView = *textureImageView,
+          .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+
+      std::array<vk::WriteDescriptorSet, 2> descriptorWrites{
+          {{.dstSet = *descriptorSets[i],
+            .dstBinding = 0,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eUniformBuffer,
+            .pBufferInfo = &bufferInfo},
+           {.dstSet = *descriptorSets[i],
+            .dstBinding = 1,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .pImageInfo = &imageInfo}}};
+
+      device.updateDescriptorSets(descriptorWrites, {});
+    }
+  }
+
+  // begin a one time command buffer
+  vk::raii::CommandBuffer beginSimpleTimeCommands() {
+    vk::CommandBufferAllocateInfo allocInfo{
+        .commandPool = *commandPool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1};
+    auto commandBuffers = device.allocateCommandBuffers(allocInfo);
+    vk::raii::CommandBuffer commandBuffer = std::move(commandBuffers.front());
+    vk::CommandBufferBeginInfo beginInfo{
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+
+    commandBuffer.begin(beginInfo);
+
+    return commandBuffer;
+  }
+
+  // end and submit a one time command buffer
+  void endSingleTimeCommands(vk::raii::CommandBuffer &&commandBuffer) {
+    commandBuffer.end();
+    vk::SubmitInfo submitInfo{.commandBufferCount = 1,
+                              .pCommandBuffers = &*commandBuffer};
+    graphicsQueue.submit(submitInfo, nullptr);
+    graphicsQueue.waitIdle();
+  }
+
+  void transitionTextureImageLayout(vk::raii::CommandBuffer &commandBuffer,
+                                    const vk::raii::Image &image,
+                                    vk::ImageLayout oldLayout,
+                                    vk::ImageLayout newLayout) {
+    vk::ImageMemoryBarrier2 barrier{
+        .srcStageMask = {},
+        .srcAccessMask = {},
+        .dstStageMask = {},
+        .dstAccessMask = {},
+        .oldLayout = oldLayout,
+        .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = *image,
+        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                             .baseMipLevel = 0,
+                             .levelCount = 1,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1}};
+
+    // (undefined to transfer destination) -> if there is no previous image
+    // operation whose result we need to preserve, the destination operation is
+    // a transfer write
+    if (oldLayout == vk::ImageLayout::eUndefined &&
+        newLayout == vk::ImageLayout::eTransferDstOptimal) {
+      barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+      barrier.srcAccessMask = {};
+      barrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+    } /*shouldn't read while writing,, nThe source stage and access mask
+         describe the previous operation, the destination stage and access mask
+         describe the operation that must wait*/
+    else if (oldLayout == vk::ImageLayout::eTransferDstOptimal &&
+             newLayout == vk::ImageLayout::eShaderReadOnlyOptimal) {
+      barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+      barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader;
+      barrier.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+    } else {
+      throw std::invalid_argument(
+          "unsupported texture image layout transition");
+    }
+    vk::DependencyInfo dependencyInfo{.dependencyFlags = {},
+                                      .imageMemoryBarrierCount = 1,
+                                      .pImageMemoryBarriers = &barrier};
+
+    commandBuffer.pipelineBarrier2(dependencyInfo);
+  }
+
+  void copyBufferToImage(vk::raii::CommandBuffer &commandBuffer,
+                         const vk::raii::Buffer &buffer,
+                         const vk::raii::Image &image, uint32_t width,
+                         uint32_t height) {
+    vk::BufferImageCopy region{
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+
+        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                             .mipLevel = 0,
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {width, height, 1}};
+
+    commandBuffer.copyBufferToImage(
+        *buffer, *image, vk::ImageLayout::eTransferDstOptimal, region);
+  }
+
+  void createTextureImage() {
+    int texWidth = 0;
+    int texHeight = 0;
+    int texChannels = 0;
+
+    stbi_uc *rawPixels = stbi_load("textures/textures.jpg", &texWidth,
+                                   &texHeight, &texChannels, STBI_rgb_alpha);
+
+    if (!rawPixels) {
+      throw std::runtime_error("failed to load texture image");
+    }
+
+    // auto release the loaded CPU pixel array
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        rawPixels, stbi_image_free);
+
+    if (texWidth <= 0 || texHeight <= 0) {
+      throw std::runtime_error("texture has invalid dimensions");
+    }
+
+    const vk::DeviceSize imageSize = static_cast<vk::DeviceSize>(texWidth) *
+                                     static_cast<vk::DeviceSize>(texHeight) * 4;
+
+    std::cout << "Texture dimensions: " << texWidth << " x " << texHeight
+              << '\n';
+
+    std::cout << "Texture size: " << imageSize << " bytes\n";
+
+    // CPU-accessible staging buffer
+    auto [stagingBuffer, stagingBufferMemory] =
+        createBuffer(imageSize, vk::BufferUsageFlagBits::eTransferSrc,
+                     vk::MemoryPropertyFlagBits::eHostVisible |
+                         vk::MemoryPropertyFlagBits::eHostCoherent);
+
+    // mapping its memory into the CPU address space
+    void *data = stagingBufferMemory.mapMemory(0, imageSize);
+
+    // copy  loaded pixels into the staging buffer
+    std::memcpy(data, pixels.get(), static_cast<std::size_t>(imageSize));
+    stagingBufferMemory.unmapMemory();
+    // cpu pixel arr is no longer needed
+    pixels.reset();
+
+    // Create GPU texture image
+    auto [image, imageMemory] = createImage(
+        static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight),
+        vk::Format::eR8G8B8A8Srgb, vk::ImageTiling::eOptimal,
+        vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        vk::MemoryPropertyFlagBits::eDeviceLocal);
+
+    textureImage = std::move(image);
+    textureImageMemory = std::move(imageMemory);
+
+    // record upload operation
+    auto commandBuffer = beginSimpleTimeCommands();
+
+    // prepare image to recieve transfer data
+    transitionTextureImageLayout(commandBuffer, textureImage,
+                                 vk::ImageLayout::eUndefined,
+                                 vk::ImageLayout::eTransferDstOptimal);
+    // copy staging buffer pixels into the image
+    copyBufferToImage(commandBuffer, stagingBuffer, textureImage,
+                      static_cast<uint32_t>(texWidth),
+                      static_cast<uint32_t>(texHeight));
+
+    // Prepare the image for fragment shader sampling
+    transitionTextureImageLayout(commandBuffer, textureImage,
+                                 vk::ImageLayout::eTransferDstOptimal,
+                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+
+    // Submit and wait for upload to finish
+    endSingleTimeCommands(std::move(commandBuffer));
+
+    std::cout << "Texture image uploaded successfully\n";
+  }
+
+  void createTextureImageView() {
+    textureImageView =
+        createImageView(*textureImage, vk::Format::eR8G8B8A8Srgb);
+  }
+
+  void createTextureSampler() {
+    vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
+
+    /*The magFilter and minFilter fields specify how to interpolate texels that
+     * are magnified or minified. Magnification concerns the oversampling
+     * problem describes above, and minification concerns undersampling. */
+    vk::SamplerCreateInfo samplerInfo{
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+
+        .mipmapMode = vk::SamplerMipmapMode::eLinear,
+
+        .addressModeU = vk::SamplerAddressMode::eRepeat,
+        .addressModeV = vk::SamplerAddressMode::eRepeat,
+        .addressModeW = vk::SamplerAddressMode::eRepeat,
+        .mipLodBias = 0.0f,
+
+        // Anisotropic filtering helps preserve texture detail when a surface is
+        // viewed at an oblique angle
+        .anisotropyEnable = vk::True,
+        .maxAnisotropy = properties.limits.maxSamplerAnisotropy,
+
+        .compareEnable = vk::False,
+        .compareOp = vk::CompareOp::eAlways,
+
+        .minLod = 0.0f,
+        .maxLod = 0.0f,
+
+        .borderColor = vk::BorderColor::eIntOpaqueBlack,
+
+        // we want normalized texture coordinates U: 0.0 to 1.0
+        // V: 0.0 to 1.0
+        .unnormalizedCoordinates = vk::False};
+
+    textureSampler = vk::raii::Sampler(device, samplerInfo);
   }
 };
 

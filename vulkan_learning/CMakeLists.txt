@@ -69,6 +69,10 @@ target_link_libraries(vulkan_learning
     glm::glm
 )
 
+target_include_directories(vulkan_learning PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/external/stb
+)
+
 target_compile_definitions(vulkan_learning
     PRIVATE
         SHADER_SPV_PATH="${SHADER_SPV}"
