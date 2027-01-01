@@ -1,5 +1,3 @@
-#include <functional>
-#include <unordered_map>
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 // coz RAII functions treat eErrorOutOfDateKHR as an error and may
@@ -20,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <limits>
 #include <memory>
@@ -28,6 +27,7 @@
 #include <string>
 #include <sys/types.h>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 #include <cstdint>
@@ -303,6 +303,7 @@ private:
   std::vector<void *> uniformBuffersMapped; // cpu ptr to write into that memory
 
   // stores image data for the fragment shader sampling
+  uint32_t mipLevels = 0;
   vk::raii::Image textureImage = nullptr;
   vk::raii::DeviceMemory textureImageMemory = nullptr;
   vk::raii::ImageView textureImageView = nullptr;
@@ -1039,14 +1040,15 @@ private:
   }
 
   vk::raii::ImageView createImageView(vk::Image image, vk::Format format,
-                                      vk::ImageAspectFlags aspectFlags) {
+                                      vk::ImageAspectFlags aspectFlags,
+                                      uint32_t mipLevels) {
     vk::ImageViewCreateInfo viewInfo{
         .image = image,
         .viewType = vk::ImageViewType::e2D,
         .format = format,
         .subresourceRange = {.aspectMask = aspectFlags,
                              .baseMipLevel = 0,
-                             .levelCount = 1,
+                             .levelCount = mipLevels,
                              .baseArrayLayer = 0,
                              .layerCount = 1}};
 
@@ -1060,7 +1062,7 @@ private:
     for (auto image : swapChainImages) {
       swapChainImageViews.emplace_back(
           createImageView(image, swapChainSurfaceFormat.format,
-                          vk::ImageAspectFlagBits::eColor));
+                          vk::ImageAspectFlagBits::eColor, 1));
     }
 
     std::cout << "Created " << swapChainImageViews.size()
@@ -1782,13 +1784,13 @@ private:
   }
 
   std::pair<vk::raii::Image, vk::raii::DeviceMemory>
-  createImage(uint32_t width, uint32_t height, vk::Format format,
-              vk::ImageTiling tiling, vk::ImageUsageFlags usage,
-              vk::MemoryPropertyFlags properties) {
+  createImage(uint32_t width, uint32_t height, uint32_t mipLevels,
+              vk::Format format, vk::ImageTiling tiling,
+              vk::ImageUsageFlags usage, vk::MemoryPropertyFlags properties) {
     vk::ImageCreateInfo imageInfo{.imageType = vk::ImageType::e2D,
                                   .format = format,
                                   .extent = {width, height, 1},
-                                  .mipLevels = 1,
+                                  .mipLevels = mipLevels,
                                   .arrayLayers = 1,
                                   .samples = vk::SampleCountFlagBits::e1,
                                   .tiling = tiling,
@@ -1970,7 +1972,8 @@ private:
   void transitionTextureImageLayout(vk::raii::CommandBuffer &commandBuffer,
                                     const vk::raii::Image &image,
                                     vk::ImageLayout oldLayout,
-                                    vk::ImageLayout newLayout) {
+                                    vk::ImageLayout newLayout,
+                                    uint32_t mipLevels) {
     vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = {},
         .srcAccessMask = {},
@@ -1983,7 +1986,7 @@ private:
         .image = *image,
         .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
                              .baseMipLevel = 0,
-                             .levelCount = 1,
+                             .levelCount = mipLevels,
                              .baseArrayLayer = 0,
                              .layerCount = 1}};
 
@@ -2048,6 +2051,13 @@ private:
     stbi_uc *rawPixels = stbi_load(TEXTURE_PATH.c_str(), &texWidth, &texHeight,
                                    &texChannels, STBI_rgb_alpha);
 
+    /// say we have texture 1024x512, max gives 1024, log(1024) base 2 is 10,
+    /// add 1 = 11, as we know, level 0 is the original texture, so the 1 is
+    /// added so that the original image has a mip level
+    mipLevels = static_cast<uint32_t>(
+                    std::floor(std::log2(std::max(texWidth, texHeight)))) +
+                1;
+
     if (!rawPixels) {
       throw std::runtime_error("failed to load texture image");
     }
@@ -2086,8 +2096,10 @@ private:
     // Create GPU texture image
     auto [image, imageMemory] = createImage(
         static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight),
-        vk::Format::eR8G8B8A8Srgb, vk::ImageTiling::eOptimal,
-        vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        mipLevels, vk::Format::eR8G8B8A8Srgb, vk::ImageTiling::eOptimal,
+        vk::ImageUsageFlagBits::eTransferSrc |
+            vk::ImageUsageFlagBits::eTransferDst |
+            vk::ImageUsageFlagBits::eSampled,
         vk::MemoryPropertyFlagBits::eDeviceLocal);
 
     textureImage = std::move(image);
@@ -2097,18 +2109,21 @@ private:
     auto commandBuffer = beginSimpleTimeCommands();
 
     // prepare image to recieve transfer data
-    transitionTextureImageLayout(commandBuffer, textureImage,
-                                 vk::ImageLayout::eUndefined,
-                                 vk::ImageLayout::eTransferDstOptimal);
+    transitionTextureImageLayout(
+        commandBuffer, textureImage, vk::ImageLayout::eUndefined,
+        vk::ImageLayout::eTransferDstOptimal, mipLevels);
     // copy staging buffer pixels into the image
     copyBufferToImage(commandBuffer, stagingBuffer, textureImage,
                       static_cast<uint32_t>(texWidth),
                       static_cast<uint32_t>(texHeight));
 
-    // Prepare the image for fragment shader sampling
-    transitionTextureImageLayout(commandBuffer, textureImage,
-                                 vk::ImageLayout::eTransferDstOptimal,
-                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+    // // Prepare the image for fragment shader sampling
+    // transitionTextureImageLayout(commandBuffer, textureImage,
+    //                              vk::ImageLayout::eTransferDstOptimal,
+    //                              vk::ImageLayout::eShaderReadOnlyOptimal);
+
+    generateMipmaps(commandBuffer, textureImage, vk::Format::eR8G8B8A8Srgb,
+                    texWidth, texHeight, mipLevels);
 
     // Submit and wait for upload to finish
     endSingleTimeCommands(std::move(commandBuffer));
@@ -2118,7 +2133,7 @@ private:
 
   void createTextureImageView() {
     textureImageView = createImageView(*textureImage, vk::Format::eR8G8B8A8Srgb,
-                                       vk::ImageAspectFlagBits::eColor);
+                                       vk::ImageAspectFlagBits::eColor, mipLevels);
   }
 
   void createTextureSampler() {
@@ -2147,7 +2162,7 @@ private:
         .compareOp = vk::CompareOp::eAlways,
 
         .minLod = 0.0f,
-        .maxLod = 0.0f,
+        .maxLod = vk::LodClampNone,
 
         .borderColor = vk::BorderColor::eIntOpaqueBlack,
 
@@ -2200,7 +2215,7 @@ private:
 
     for (size_t i = 0; i < swapChainImages.size(); ++i) {
       auto [image, memory] =
-          createImage(swapChainExtent.width, swapChainExtent.height,
+          createImage(swapChainExtent.width, swapChainExtent.height, 1,
                       depthFormat, vk::ImageTiling::eOptimal,
                       vk::ImageUsageFlagBits::eDepthStencilAttachment,
                       vk::MemoryPropertyFlagBits::eDeviceLocal);
@@ -2208,8 +2223,9 @@ private:
       depthImages.emplace_back(std::move(image));
       depthImageMemories.emplace_back(std::move(memory));
 
-      depthImageViews.emplace_back(createImageView(
-          *depthImages.back(), depthFormat, vk::ImageAspectFlagBits::eDepth));
+      depthImageViews.emplace_back(
+          createImageView(*depthImages.back(), depthFormat,
+                          vk::ImageAspectFlagBits::eDepth, 1));
     }
   }
 
@@ -2237,7 +2253,7 @@ private:
     // vertices per face, so we can now directly iterate over the vertices and
     // dump them straight into our vertices vector
 
-    //this for vertex deduplication
+    // this for vertex deduplication
     std::unordered_map<Vertex, int> unique_vertices{};
     for (const auto &shape : shapes) {
       for (const auto &index : shape.mesh.indices) {
@@ -2270,9 +2286,131 @@ private:
         }
         indices.push_back(it->second);
       }
-      
     }
     std::cout << "vertices size: " << vertices.size() << "\n";
+  }
+
+  void generateMipmaps(vk::raii::CommandBuffer &commandBuffer,
+                       vk::raii::Image &image, vk::Format imageFormat,
+                       int32_t texWidth, int32_t texHeight,
+                       uint32_t mipLevels) {
+
+    vk::FormatProperties formatProperties =
+        physicalDevice.getFormatProperties(imageFormat);
+
+    if (!(formatProperties.optimalTilingFeatures &
+          vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
+      throw std::runtime_error("texture image format does not suppot blitting");
+    }
+
+    vk::ImageMemoryBarrier2 barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+        .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+        .image = image,
+        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                             .baseMipLevel = 0,
+                             .levelCount = 1,
+                             .baseArrayLayer = 0,
+                             .layerCount =
+                                 1}}; // the barrier affects one mip level
+
+    // packages the image barrier into a vk::DependencyInfo and records it
+    auto applyBarrier = [&](const vk::ImageMemoryBarrier2 &imageBarrier) {
+      vk::DependencyInfo dependencyInfo{.imageMemoryBarrierCount = 1,
+                                        .pImageMemoryBarriers = &imageBarrier};
+      commandBuffer.pipelineBarrier2(dependencyInfo);
+    };
+
+    // represent dim of current source mip level
+    int32_t mipWidth = texWidth;
+    int32_t mipHeight = texHeight;
+    // start at 1 , coz mipLevel 0 already contains the original texture
+    for (uint32_t i{1}; i < mipLevels; ++i) {
+      // The previous mip level becomes the source
+      barrier.subresourceRange.baseMipLevel = i - 1;
+
+      barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+      barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+
+      barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+
+      barrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+
+      applyBarrier(barrier);
+
+      // /describe regions that will be used for the blitting operation
+      vk::ImageBlit imageBlit{
+          // source regions
+          .srcSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                          .mipLevel = i - 1, // prev miplevel is the src
+                          .baseArrayLayer = 0,
+                          .layerCount = 1},
+          // src offsets, defines entire source region
+          .srcOffsets =
+              std::array<vk::Offset3D, 2>{vk::Offset3D{0, 0, 0},
+                                          vk::Offset3D{mipWidth, mipHeight, 1}},
+
+          .dstSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
+                             .mipLevel = i, // dst miplevel
+                             .baseArrayLayer = 0,
+                             .layerCount = 1},
+
+          // defines destination region as half the dimension
+          .dstOffsets = std::array<vk::Offset3D, 2>{
+              vk::Offset3D{0, 0, 0},
+              vk::Offset3D{mipWidth > 1 ? mipWidth / 2 : 1,
+                           mipHeight > 1 ? mipHeight / 2 : 1, 1}}};
+
+      // we record the operation
+      // we pass the image twice, coz,the source and destination are different
+      // mip levels of the same Vulkan image
+      commandBuffer.blitImage(image, vk::ImageLayout::eTransferSrcOptimal,
+                              image, vk::ImageLayout::eTransferDstOptimal,
+                              imageBlit, vk::Filter::eLinear);
+
+      // transition previous mip level to shader readable layout
+      barrier.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+      barrier.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+
+      barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+      barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+
+      barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader;
+      barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+
+      applyBarrier(barrier);
+
+      // update dimensions for next iteration
+      if (mipWidth > 1) {
+        mipWidth /= 2;
+      }
+      if (mipHeight > 1) {
+        mipHeight /= 2;
+      }
+    }
+
+    // transition to final mip level
+    // TRANSFER_DST -> SHADER_READ_ONLY
+    barrier.subresourceRange.baseMipLevel = mipLevels - 1;
+
+    barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+    barrier.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+
+    barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+    barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+
+    barrier.dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader;
+    barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+
+    applyBarrier(barrier);
   }
 };
 
