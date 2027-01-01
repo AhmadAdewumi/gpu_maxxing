@@ -1,11 +1,12 @@
-#include <tuple>
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
-#include <glm/ext/vector_float2.hpp>
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 // coz RAII functions treat eErrorOutOfDateKHR as an error and may
 // throw an exception instead of returning the result
 #define VULKAN_HPP_HANDLE_ERROR_OUT_OF_DATE_AS_SUCCESS
 #define STB_IMAGE_IMPLEMENTATION
+
+#define TINYOBJLOADER_IMPLEMENTATION
+#include <tiny_obj_loader.h>
 
 // TO use C++ 20 designated initializers for vulkan structures, must be defined
 // before including the vulkan-hpp headers
@@ -22,6 +23,7 @@
 #include <ostream>
 #include <string>
 #include <sys/types.h>
+#include <tuple>
 #include <utility>
 
 #include <cstdint>
@@ -40,6 +42,7 @@
 #include <exception>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/ext/matrix_float4x4.hpp>
+#include <glm/ext/vector_float2.hpp>
 #include <glm/ext/vector_float3.hpp>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -157,6 +160,8 @@ public:
 private:
   static constexpr int width = 800;
   static constexpr int height = 600;
+  const std::string MODEL_PATH = "models/viking_room.obj";
+  const std::string TEXTURE_PATH = "textures/viking_room.png";
 
   /*
    * order maintained, objects destroyed in reverse declaration order
@@ -254,6 +259,9 @@ private:
   // signals completion of the graphics submission
   std::vector<vk::raii::Fence> inFlightFences;
 
+  std::vector<Vertex> vertices;
+  std::vector<uint32_t> indices;
+
   /// device buffer
   vk::raii::Buffer vertexBuffer = nullptr;
   vk::raii::DeviceMemory vertexBufferMemory = nullptr;
@@ -284,22 +292,6 @@ private:
 
   uint32_t frameIndex = 0;
   bool framebufferResized = false;
-
-  /// interleaved storage approach
-  /// the planar approach stores by group -> like colors together and positions
-  /// together
-  const std::vector<Vertex> vertices = {
-      {{-0.5f, -0.5f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-      {{0.5f, -0.5f, 0.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}},
-      {{0.5f, 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}},
-      {{-0.5f, 0.5f, 0.0f}, {1.0f, 1.0f, 1.0f}, {0.0f, 1.0f}},
-
-      {{-0.5f, -0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-      {{0.5f, -0.5f, -0.5f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}},
-      {{0.5f, 0.5f, -0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}},
-      {{-0.5f, 0.5f, -0.5f}, {1.0f, 1.0f, 1.0f}, {0.0f, 1.0f}}};
-
-  const std::vector<uint16_t> indices = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
 
   // CPU to GPU synchronization
   // signals completion of the graphics submission
@@ -373,6 +365,7 @@ private:
     createTextureImage();
     createTextureImageView();
     createTextureSampler();
+    loadModel();
     createVertexBuffer();
     createIndexBuffer();
     createUniformBuffers();
@@ -1433,7 +1426,12 @@ private:
     commandBuffer.bindVertexBuffers(0, *vertexBuffer, vk::DeviceSize{0});
 
     // bind index buffer also
-    commandBuffer.bindIndexBuffer(*indexBuffer, 0, vk::IndexType::eUint16);
+    // vk::IndexTypeValue<decltype(indices)::value_type>::value automatically
+    // gives us the indices type, uint32_t for now, i could have just use this,
+    // vk::IndexType::eUint32, but gatz try new stuff out
+    commandBuffer.bindIndexBuffer(
+        *indexBuffer, 0,
+        vk::IndexTypeValue<decltype(indices)::value_type>::value);
 
     commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
                                      *pipelineLayout, 0,
@@ -2019,8 +2017,11 @@ private:
     int texHeight = 0;
     int texChannels = 0;
 
-    stbi_uc *rawPixels = stbi_load("textures/textures.jpg", &texWidth,
-                                   &texHeight, &texChannels, STBI_rgb_alpha);
+    // stbi_uc *rawPixels = stbi_load("textures/textures.jpg", &texWidth,
+    //                                &texHeight, &texChannels, STBI_rgb_alpha);
+
+    stbi_uc *rawPixels = stbi_load(TEXTURE_PATH.c_str(), &texWidth, &texHeight,
+                                   &texChannels, STBI_rgb_alpha);
 
     if (!rawPixels) {
       throw std::runtime_error("failed to load texture image");
@@ -2184,6 +2185,48 @@ private:
 
       depthImageViews.emplace_back(createImageView(
           *depthImages.back(), depthFormat, vk::ImageAspectFlagBits::eDepth));
+    }
+  }
+
+  void loadModel() {
+    // Stores the model's vertex attributes: positions, normals and texture
+    // coordinates
+    tinyobj::attrib_t attrib;
+
+    // Stores the model's separate objects and their mesh faces
+    std::vector<tinyobj::shape_t> shapes;
+    // Stores material definitions from the OBJ file
+    std::vector<tinyobj::material_t> materials;
+    // warnings produced during loading
+    std::string warn;
+    // errors produced during loading
+    std::string err;
+
+    if (!tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err,
+                          MODEL_PATH.c_str())) {
+      throw std::runtime_error(warn + err);
+    }
+    // LoadObj triangulates faces by default, LoadObj has an optional parameter
+    // to automatically triangulate such faces, which is enabled by default
+    // The triangulation feature has already made sure that there are three
+    // vertices per face, so we can now directly iterate over the vertices and
+    // dump them straight into our vertices vector
+    for (const auto &shape : shapes) {
+      for (const auto &index : shape.mesh.indices) {
+        Vertex vertex{};
+
+        vertex.pos = {attrib.vertices[3 * index.vertex_index + 0],
+                      attrib.vertices[3 * index.vertex_index + 1],
+                      attrib.vertices[3 * index.vertex_index + 2]};
+
+        vertex.texCoord = {attrib.texcoords[2 * index.texcoord_index + 0],
+                           1.0f - attrib.texcoords[2 * index.texcoord_index + 1]};
+
+        vertex.color = {1.0f, 1.0f, 1.0f};
+
+        vertices.push_back(vertex);
+        indices.push_back(static_cast<uint32_t>(indices.size()));
+      }
     }
   }
 };
