@@ -1,3 +1,5 @@
+#include <functional>
+#include <unordered_map>
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 // coz RAII functions treat eErrorOutOfDateKHR as an error and may
@@ -7,6 +9,8 @@
 
 #define TINYOBJLOADER_IMPLEMENTATION
 #include <tiny_obj_loader.h>
+
+#define GLM_ENABLE_EXPERIMENTAL
 
 // TO use C++ 20 designated initializers for vulkan structures, must be defined
 // before including the vulkan-hpp headers
@@ -46,6 +50,7 @@
 #include <glm/ext/vector_float3.hpp>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtx/hash.hpp>
 #include <glm/trigonometric.hpp>
 #include <iostream>
 #include <stdexcept>
@@ -145,7 +150,27 @@ struct Vertex {
               .format = vk::Format::eR32G32Sfloat,
               .offset = offsetof(Vertex, texCoord)}}};
   }
+
+  bool operator==(const Vertex &other) const {
+    return pos == other.pos && color == other.color &&
+           texCoord == other.texCoord;
+  }
 };
+
+namespace std {
+template <> struct hash<Vertex> {
+  size_t operator()(Vertex const &vertex) const {
+    size_t posHash = hash<glm::vec3>()(vertex.pos);
+    size_t colorHash = hash<glm::vec3>()(vertex.color);
+    size_t texHash = hash<glm::vec2>()(vertex.texCoord);
+
+    size_t combined = (posHash ^ (colorHash << 1));
+    combined = combined >> 1;
+    combined = combined ^ (texHash << 1);
+    return combined;
+  }
+};
+} // namespace std
 
 class HelloTriangleApplication {
 public:
@@ -2211,6 +2236,9 @@ private:
     // The triangulation feature has already made sure that there are three
     // vertices per face, so we can now directly iterate over the vertices and
     // dump them straight into our vertices vector
+
+    //this for vertex deduplication
+    std::unordered_map<Vertex, int> unique_vertices{};
     for (const auto &shape : shapes) {
       for (const auto &index : shape.mesh.indices) {
         Vertex vertex{};
@@ -2219,15 +2247,32 @@ private:
                       attrib.vertices[3 * index.vertex_index + 1],
                       attrib.vertices[3 * index.vertex_index + 2]};
 
+        // without 1-attrib.texcoords, the texture looks wobbly, because,The OBJ
+        // format assumes a coordinate system where a vertical coordinate of 0
+        // means the bottom of the image, however we’ve uploaded our image into
+        // Vulkan in a top to bottom orientation where 0 means the top of the
+        // image. we solve this by flipping the vertical component of the
+        // texture coordinates
         vertex.texCoord = {attrib.texcoords[2 * index.texcoord_index + 0],
-                           1.0f - attrib.texcoords[2 * index.texcoord_index + 1]};
+                           1.0f -
+                               attrib.texcoords[2 * index.texcoord_index + 1]};
 
         vertex.color = {1.0f, 1.0f, 1.0f};
 
-        vertices.push_back(vertex);
-        indices.push_back(static_cast<uint32_t>(indices.size()));
+        // vertices.push_back(vertex);
+        // indices.push_back(static_cast<uint32_t>(indices.size()));
+
+        auto [it, inserted] = unique_vertices.insert(
+            {vertex, static_cast<uint32_t>(vertices.size())});
+
+        if (inserted) {
+          vertices.push_back(vertex);
+        }
+        indices.push_back(it->second);
       }
+      
     }
+    std::cout << "vertices size: " << vertices.size() << "\n";
   }
 };
 
